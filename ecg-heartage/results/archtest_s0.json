@@ -1,0 +1,49 @@
+{
+  "tag": "archtest",
+  "seed": 0,
+  "git": "451d6c1",
+  "args": {
+    "seed": 0,
+    "epochs": 5,
+    "bs": 128,
+    "lr": 0.003,
+    "width": 32,
+    "arch": "resnet",
+    "dropout": 0.2,
+    "strategy": "normalize",
+    "fixed_w": 20.0,
+    "tag": "archtest",
+    "test": false,
+    "degrade": "",
+    "quiet": true
+  },
+  "params": 2229146,
+  "age_scale": 16.63298797607422,
+  "device": "mps",
+  "platform": "macOS-26.5.2-arm64-arm-64bit",
+  "train_seconds": 38.6,
+  "best_epoch": 5,
+  "loss_weights": {
+    "age": 0.06012148878111699,
+    "sex": 1.0
+  },
+  "val": {
+    "age_mae": 9.90641975402832,
+    "age_rmse": 12.748703002929688,
+    "age_r": 0.6726589848359952,
+    "sex_auc": 0.7549151711888282,
+    "sex_acc": 0.6758524054180289,
+    "age_gap_mean": 0.16081462800502777,
+    "age_gap_std": 12.747689247131348,
+    "gap_vs_age_r": -0.6658666668180049,
+    "n": 2141,
+    "age_mae_ci": [
+      9.582121348381042,
+      10.268034672737121
+    ],
+    "sex_auc_ci": [
+      0.7339178693088534,
+      0.7746764093258517
+    ]
+  }
+}

@@ -1,10 +1,26 @@
-"""Baseline: predict age and sex from PTB-XL lead I.
+"""Train the age + sex model on PTB-XL lead I.
 
-Splits are PTB-XL's own patient-wise strat_fold (1-8 train, 9 val, 10 test). Do not replace
-these with a random split: several published results in this area are inflated because records
-from the same patient landed in both train and test.
+Discipline enforced here:
+  * Splits are PTB-XL's own patient-wise strat_fold (1-8 train / 9 val / 10 test).
+  * The TEST fold is only evaluated when --test is passed. Development uses val only.
+    Repeated peeking at test is how you overfit 2,164 records without noticing.
+  * age_scale for the loss comes from the TRAIN fold, never the full dataset.
+  * Every run writes a JSON to results/ and its predictions to results/preds/ so downstream
+    analysis (bias correction, bootstrap, saliency) never needs to retrain.
+
+Usage:
+    python src/train_baseline.py --seed 0
+    python src/train_baseline.py --seed 0 --test          # only at the very end
+    python src/train_baseline.py --degrade '{"lowpass_hz":40,"snr_db":20}'
 """
+from __future__ import annotations
+
 import argparse
+import json
+import platform
+import random
+import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
@@ -13,10 +29,22 @@ import torch.nn as nn
 from sklearn.metrics import roc_auc_score
 from torch.utils.data import DataLoader, TensorDataset
 
-from model import ECGNet
+from losses import MultiTaskLoss
+from models import ARCHITECTURES, build
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data" / "ptbxl_leadI.npz"
+RESULTS = ROOT / "results"
+PREDS = RESULTS / "preds"
+FS = 100  # Hz, PTB-XL records100
+
+
+# --------------------------------------------------------------------------- utils
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
 
 
 def pick_device() -> torch.device:
@@ -27,108 +55,194 @@ def pick_device() -> torch.device:
     return torch.device("cpu")
 
 
-# ---------------------------------------------------------------------------
-# TODO(sid): decide how the two task losses are combined.
-#
-# Why this matters and why I did not just pick one:
-#   age_loss is an L1 in YEARS. Early in training it is ~15-20.
-#   sex_loss is a BCE in nats. It starts at ~0.69 and never exceeds ~1.
-# So a naive `age_loss + sex_loss` lets age dominate by more than an order of magnitude, and
-# the sex head barely trains. That is a real failure mode, not a hyperparameter nitpick.
-#
-# Three defensible strategies, each with a different consequence:
-#   1. Fixed weight:      scale sex_loss up (e.g. * 20) so gradients are comparable.
-#                         Simple and predictable, but the constant is a guess you must justify.
-#   2. Normalize age:     divide age_loss by the training-set age std (~17 yrs) so both losses
-#                         are dimensionless. Principled; the ratio then means something.
-#   3. Learned weighting: Kendall-style uncertainty weighting, learn a log-variance per task.
-#                         Most elegant, adds 2 parameters, harder to explain to a judge.
-#
-# Write 5-10 lines below. Return a single scalar to backpropagate.
-# ---------------------------------------------------------------------------
-def combine_losses(age_loss: torch.Tensor, sex_loss: torch.Tensor) -> torch.Tensor:
-    raise NotImplementedError(
-        "Implement combine_losses(). See the note above for the three strategies."
-    )
+def git_sha() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, stderr=subprocess.DEVNULL
+        ).decode().strip()
+    except Exception:
+        return "unknown"
 
 
-def score_split(model, loader, dev):
+def bootstrap_ci(fn, *arrays, n_boot: int = 1000, seed: int = 0, alpha: float = 0.05):
+    """Percentile bootstrap CI for a metric computed over paired arrays."""
+    rng = np.random.default_rng(seed)
+    n = len(arrays[0])
+    stats = np.empty(n_boot)
+    for b in range(n_boot):
+        idx = rng.integers(0, n, n)
+        try:
+            stats[b] = fn(*[a[idx] for a in arrays])
+        except ValueError:  # e.g. a resample that ends up single-class for AUC
+            stats[b] = np.nan
+    stats = stats[~np.isnan(stats)]
+    lo, hi = np.percentile(stats, [100 * alpha / 2, 100 * (1 - alpha / 2)])
+    return float(lo), float(hi)
+
+
+def _mae(y, p):
+    return float(np.mean(np.abs(y - p)))
+
+
+# --------------------------------------------------------------------------- eval
+@torch.no_grad()
+def predict(model, loader, dev):
     model.train(False)
-    ages_t, ages_p, sex_t, sex_p = [], [], [], []
-    with torch.no_grad():
-        for x, ya, ys in loader:
-            pa, ps = model(x.to(dev))
-            ages_t.append(ya.numpy())
-            ages_p.append(pa.cpu().numpy())
-            sex_t.append(ys.numpy())
-            sex_p.append(torch.sigmoid(ps).cpu().numpy())
-    at, ap = np.concatenate(ages_t), np.concatenate(ages_p)
-    st, sp = np.concatenate(sex_t), np.concatenate(sex_p)
-    return {
-        "age_mae": float(np.mean(np.abs(at - ap))),
+    A_t, A_p, S_t, S_p = [], [], [], []
+    for x, ya, ys in loader:
+        pa, ps = model(x.to(dev))
+        A_t.append(ya.numpy()); A_p.append(pa.float().cpu().numpy())
+        S_t.append(ys.numpy()); S_p.append(torch.sigmoid(ps).float().cpu().numpy())
+    return (np.concatenate(A_t), np.concatenate(A_p),
+            np.concatenate(S_t), np.concatenate(S_p))
+
+
+def metrics(at, ap, st, sp, with_ci: bool = False, seed: int = 0) -> dict:
+    out = {
+        "age_mae": _mae(at, ap),
+        "age_rmse": float(np.sqrt(np.mean((at - ap) ** 2))),
+        "age_r": float(np.corrcoef(at, ap)[0, 1]),
         "sex_auc": float(roc_auc_score(st, sp)),
-        "age_gap_std": float(np.std(ap - at)),  # spread of the "heart age gap"
+        "sex_acc": float(np.mean((sp > 0.5) == (st > 0.5))),
+        "age_gap_mean": float(np.mean(ap - at)),
+        "age_gap_std": float(np.std(ap - at)),
+        # If the model regressed to the mean, the gap correlates with true age. This number
+        # is the size of that artifact; calibrate.py removes it.
+        "gap_vs_age_r": float(np.corrcoef(at, ap - at)[0, 1]),
+        "n": int(len(at)),
     }
+    if with_ci:
+        out["age_mae_ci"] = bootstrap_ci(_mae, at, ap, seed=seed)
+        out["sex_auc_ci"] = bootstrap_ci(lambda y, p: roc_auc_score(y, p), st, sp, seed=seed)
+    return out
 
 
+# --------------------------------------------------------------------------- main
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--bs", type=int, default=128)
     parser.add_argument("--lr", type=float, default=3e-3)
+    parser.add_argument("--width", type=int, default=32)
+    parser.add_argument("--arch", default="ecgnet", choices=list(ARCHITECTURES))
+    parser.add_argument("--dropout", type=float, default=0.2)
+    parser.add_argument("--strategy", default="normalize",
+                        choices=["normalize", "fixed", "uncertainty"])
+    parser.add_argument("--fixed-w", type=float, default=20.0)
+    parser.add_argument("--tag", default="baseline")
+    parser.add_argument("--test", action="store_true",
+                        help="evaluate the held-out test fold. Use ONCE, at the end.")
+    parser.add_argument("--degrade", default="",
+                        help='JSON degradation config, e.g. \'{"lowpass_hz":40,"snr_db":20}\'')
+    parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args()
+
+    set_seed(args.seed)
+    RESULTS.mkdir(exist_ok=True)
+    PREDS.mkdir(parents=True, exist_ok=True)
 
     d = np.load(DATA)
     X, age, sex, fold = d["X"], d["age"], d["sex"], d["fold"]
+    tr, va, te = fold <= 8, fold == 9, fold == 10
 
-    def subset(mask):
+    # Optional signal degradation (phase 3). Applied to ALL splits: the question is
+    # "if the whole world recorded on a cheap device, does the biomarker survive?"
+    degrade_cfg = json.loads(args.degrade) if args.degrade else None
+    if degrade_cfg:
+        from degrade import degrade_batch  # local import: only needed for phase 3
+        X = degrade_batch(X, fs=FS, seed=args.seed, **degrade_cfg)
+
+    # Loss scale from the TRAIN fold only.
+    age_scale = float(age[tr].std())
+
+    def subset(m):
         return TensorDataset(
-            torch.from_numpy(X[mask]).unsqueeze(1),
-            torch.from_numpy(age[mask]),
-            torch.from_numpy(sex[mask]).float(),
+            torch.from_numpy(X[m]).unsqueeze(1),
+            torch.from_numpy(age[m]),
+            torch.from_numpy(sex[m]).float(),
         )
 
-    tr, va, te = fold <= 8, fold == 9, fold == 10
-    print(f"train={tr.sum()}  val={va.sum()}  test={te.sum()}  (patient-wise folds)")
-
-    dl_tr = DataLoader(subset(tr), batch_size=args.bs, shuffle=True, drop_last=True)
-    dl_va = DataLoader(subset(va), batch_size=256)
-    dl_te = DataLoader(subset(te), batch_size=256)
+    g = torch.Generator().manual_seed(args.seed)
+    dl_tr = DataLoader(subset(tr), batch_size=args.bs, shuffle=True, drop_last=True, generator=g)
+    dl_va = DataLoader(subset(va), batch_size=512)
+    dl_te = DataLoader(subset(te), batch_size=512)
 
     dev = pick_device()
-    print(f"device: {dev}")
-    model = ECGNet().to(dev)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    kw = {} if args.arch == "ecgnet" else {"dropout": args.dropout}
+    model = build(args.arch, width=args.width, **kw).to(dev)
+    crit = MultiTaskLoss(args.strategy, age_scale=age_scale, fixed_w=args.fixed_w).to(dev)
+    n_par = sum(p.numel() for p in model.parameters())
+
+    params = list(model.parameters()) + list(crit.parameters())
+    opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(
         opt, max_lr=args.lr, epochs=args.epochs, steps_per_epoch=len(dl_tr)
     )
     l1, bce = nn.L1Loss(), nn.BCEWithLogitsLoss()
 
-    best, best_state = float("inf"), None
+    if not args.quiet:
+        print(f"tag={args.tag} seed={args.seed} device={dev} params={n_par:,} "
+              f"strategy={args.strategy} age_scale={age_scale:.2f}")
+        print(f"train={tr.sum()} val={va.sum()} test={te.sum()} degrade={degrade_cfg}")
+
+    best_mae, best_state, best_ep = float("inf"), None, -1
+    t0 = time.time()
     for ep in range(1, args.epochs + 1):
         model.train(True)
         for x, ya, ys in dl_tr:
             x, ya, ys = x.to(dev), ya.to(dev), ys.to(dev)
             pa, ps = model(x)
-            loss = combine_losses(l1(pa, ya), bce(ps, ys))
+            loss = crit(l1(pa, ya), bce(ps, ys))
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
             sched.step()
 
-        m = score_split(model, dl_va, dev)
-        print(f"ep {ep:3d}  val age MAE {m['age_mae']:5.2f} yrs   sex AUC {m['sex_auc']:.4f}")
-        if m["age_mae"] < best:
-            best = m["age_mae"]
+        m = metrics(*predict(model, dl_va, dev))
+        if m["age_mae"] < best_mae:
+            best_mae, best_ep = m["age_mae"], ep
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        if not args.quiet and (ep % 5 == 0 or ep == 1):
+            print(f"  ep {ep:3d}  val MAE {m['age_mae']:6.2f}  AUC {m['sex_auc']:.4f}"
+                  f"  (best {best_mae:.2f} @ {best_ep})")
 
+    train_s = time.time() - t0
     model.load_state_dict(best_state)
-    m = score_split(model, dl_te, dev)
-    print("\n=== HELD-OUT TEST (fold 10) ===")
-    print(f"age MAE      {m['age_mae']:.2f} years      (target < 9)")
-    print(f"sex AUC      {m['sex_auc']:.4f}            (target > 0.90)")
-    print(f"age-gap std  {m['age_gap_std']:.2f} years  (spread of predicted minus actual)")
-    torch.save(best_state, ROOT / "data" / "ecgnet_leadI.pt")
+
+    at, ap, st, sp = predict(model, dl_va, dev)
+    res = {
+        "tag": args.tag, "seed": args.seed, "git": git_sha(),
+        "args": vars(args), "params": n_par, "age_scale": age_scale,
+        "device": str(dev), "platform": platform.platform(),
+        "train_seconds": round(train_s, 1), "best_epoch": best_ep,
+        "loss_weights": crit.weights(),
+        "val": metrics(at, ap, st, sp, with_ci=True, seed=args.seed),
+    }
+    np.savez_compressed(PREDS / f"{args.tag}_s{args.seed}_val.npz",
+                        age_true=at, age_pred=ap, sex_true=st, sex_pred=sp)
+
+    if args.test:
+        tat, tap, tst, tsp = predict(model, dl_te, dev)
+        res["test"] = metrics(tat, tap, tst, tsp, with_ci=True, seed=args.seed)
+        np.savez_compressed(PREDS / f"{args.tag}_s{args.seed}_test.npz",
+                            age_true=tat, age_pred=tap, sex_true=tst, sex_pred=tsp)
+
+    (RESULTS / f"{args.tag}_s{args.seed}.json").write_text(json.dumps(res, indent=2))
+    torch.save(best_state, ROOT / "data" / f"{args.tag}_s{args.seed}.pt")
+
+    if not args.quiet:
+        v = res["val"]
+        print(f"\n  VAL  age MAE {v['age_mae']:.2f} "
+              f"[{v['age_mae_ci'][0]:.2f}, {v['age_mae_ci'][1]:.2f}]   "
+              f"sex AUC {v['sex_auc']:.4f} [{v['sex_auc_ci'][0]:.4f}, {v['sex_auc_ci'][1]:.4f}]")
+        print(f"  gap-vs-age r = {v['gap_vs_age_r']:+.3f}  (regression-to-mean artifact)")
+        if args.test:
+            t = res["test"]
+            print(f"  TEST age MAE {t['age_mae']:.2f} "
+                  f"[{t['age_mae_ci'][0]:.2f}, {t['age_mae_ci'][1]:.2f}]   "
+                  f"sex AUC {t['sex_auc']:.4f}")
+        print(f"  {train_s:.0f}s -> results/{args.tag}_s{args.seed}.json")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,52 @@
+{
+  "corrector": {
+    "kind": "inverse_regression",
+    "a": 0.4823061816223001,
+    "b": 31.16073019221,
+    "n_fit": 2141
+  },
+  "fit_source": "results/preds/baseline_s0_val.npz",
+  "note": "a and b were fitted on the val split, so the val 'after' numbers are in-sample. Quote the test split for anything external.",
+  "splits": {
+    "val": {
+      "n": 2141,
+      "in_sample": true,
+      "before": {
+        "age_mae": 9.724006146818942,
+        "age_rmse": 12.481732777719172,
+        "gap_vs_age_r": -0.7107119735252894,
+        "slope": 0.4823061816223001,
+        "intercept": 31.16073019221,
+        "pred_min": 19.569583892822266,
+        "pred_max": 92.85588073730469,
+        "pred_range": 73.28629684448242,
+        "pred_std": 12.057301561432716,
+        "gap_mean": 0.16196909177977034,
+        "gap_std": 12.480681838252956
+      },
+      "after": {
+        "age_mae": 14.162520212412964,
+        "age_rmse": 18.20409783274092,
+        "gap_vs_age_r": 1.3619318621467665e-16,
+        "slope": 1.0000000000000002,
+        "intercept": 0.0,
+        "pred_min": -24.0327550030551,
+        "pred_max": 127.91698073944431,
+        "pred_range": 151.9497357424994,
+        "pred_std": 24.999268143062984,
+        "gap_mean": 8.708379909549289e-15,
+        "gap_std": 18.20409783274092
+      },
+      "delta": {
+        "age_mae": 4.438514065594022,
+        "gap_vs_age_r": 0.7107119735252895,
+        "pred_range": 78.66343889801698
+      },
+      "cole_gap": {
+        "mean": 2.4293193954992684e-15,
+        "std": 8.779948915588061,
+        "vs_age_r": 4.729849950134576e-17
+      }
+    }
+  }
+}

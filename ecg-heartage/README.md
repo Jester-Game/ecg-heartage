@@ -21,13 +21,25 @@ A negative result ("the cheap rig loses the signal") is still a real finding.
 
 ## Targets
 
-| Task | Literature | Our target on PTB-XL lead I |
-|---|---|---|
-| Age (regression) | MAE ~6.9 yrs (12-lead, Attia 2019) | MAE < 9 yrs |
-| Sex (binary) | AUC 0.97 (12-lead) | AUC > 0.90 |
+**These were revised on 2026-07-27 after we realised the original targets were anchored to
+12-lead literature, which is the wrong reference class for a single-lead device.** The revision
+and its reasoning are recorded in NOTES.md rather than quietly edited, because moving a goalpost
+after seeing results is otherwise bad practice.
 
-Lead I alone is a harder problem than 12-lead, so beating the 12-lead numbers is not the goal.
-Matching them approximately from one lead is the interesting claim.
+The right comparison is Dias et al. 2023 (doi 10.36227/techrxiv.23908089), who ran the
+lead-reduction study explicitly:
+
+| Leads | Age MAE | Age rho | Sex AUC |
+|---|---|---|---|
+| 12-lead | 9.02 | 0.811 | 0.910 |
+| **1-lead** | **11.63** | **0.679** | **0.800** |
+| **ours, lead I** | **9.81** | **0.682** | **0.751** |
+
+Revised targets: match or beat published **single-lead** performance, i.e. age rho >= 0.68 and
+sex AUC >= 0.80. Age rho is already met. Sex AUC is not yet.
+
+Note that MAE is not directly comparable across datasets because it depends on the age
+distribution, so the correlation is the fair comparison and the MAE column is suggestive only.
 
 ## Honest scope
 

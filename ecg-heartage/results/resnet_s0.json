@@ -1,0 +1,49 @@
+{
+  "tag": "resnet",
+  "seed": 0,
+  "git": "451d6c1",
+  "args": {
+    "seed": 0,
+    "epochs": 40,
+    "bs": 128,
+    "lr": 0.002,
+    "width": 32,
+    "arch": "resnet",
+    "dropout": 0.2,
+    "strategy": "normalize",
+    "fixed_w": 20.0,
+    "tag": "resnet",
+    "test": false,
+    "degrade": "",
+    "quiet": true
+  },
+  "params": 2229146,
+  "age_scale": 16.63298797607422,
+  "device": "mps",
+  "platform": "macOS-26.5.2-arm64-arm-64bit",
+  "train_seconds": 154.4,
+  "best_epoch": 15,
+  "loss_weights": {
+    "age": 0.06012148878111699,
+    "sex": 1.0
+  },
+  "val": {
+    "age_mae": 9.937467575073242,
+    "age_rmse": 12.712631225585938,
+    "age_r": 0.6739572182100713,
+    "sex_auc": 0.7546894276789542,
+    "sex_acc": 0.6805231200373657,
+    "age_gap_mean": -0.5315669178962708,
+    "age_gap_std": 12.701513290405273,
+    "gap_vs_age_r": -0.6805691860508584,
+    "n": 2141,
+    "age_mae_ci": [
+      9.611506962776184,
+      10.310852789878846
+    ],
+    "sex_auc_ci": [
+      0.7340928990267167,
+      0.7753667003265655
+    ]
+  }
+}
