@@ -272,6 +272,61 @@ What this does and does not license us to say:
   phase 5 hardware testing exists to check, and the presets themselves are engineering estimates
   rather than measurements.
 
+## 2026-07-27 — DEGRADATION: full dose-response curves
+
+Presets, 3 seeds each (val):
+
+| condition | age MAE | sex AUC | age r |
+|---|---|---|---|
+| clinical | 9.81 +- 0.07 | 0.7512 +- 0.0038 | 0.682 |
+| ad8232_good | 9.85 +- 0.03 | 0.7553 +- 0.0017 | 0.685 |
+| ad8232_typical | 9.97 +- 0.13 | 0.7478 +- 0.0121 | 0.677 |
+| ad8232_poor | 10.44 +- 0.24 | 0.7209 +- 0.0113 | 0.632 |
+
+Only `ad8232_poor` exceeds the 0.5 yr claim threshold (+0.63 yrs), and its AUC drop of 0.030 is
+about twice the +-0.014 precision. good and typical are within noise of clinical.
+
+SNR sweep, noise only, **1 seed each** so individual points carry ~+-0.07 run-to-run noise and
+should not be over-read. The monotone trend across five points is the evidence, not any single
+point:
+
+| SNR | age MAE | sex AUC |
+|---|---|---|
+| 30 dB | 9.73 | 0.7486 |
+| 20 dB | 9.86 | 0.7379 |
+| 15 dB | 10.05 | 0.7310 |
+| 10 dB | 10.06 | 0.7155 |
+| 5 dB | 10.82 | 0.6957 |
+
+Bandwidth sweep, lowpass only, 1 seed each:
+
+| lowpass | age MAE | sex AUC |
+|---|---|---|
+| 40 Hz | 9.78 | 0.7564 |
+| 25 Hz | 9.80 | 0.7438 |
+| 15 Hz | 10.03 | 0.7502 |
+
+### The engineering conclusion
+
+**Noise matters far more than bandwidth.** Going from 50 Hz to 15 Hz of bandwidth costs 0.25 yrs,
+inside the noise threshold. Going from 30 dB to 5 dB SNR costs 1.09 yrs, well outside it.
+
+For the device that means: **prioritise electrode contact quality and analog noise performance;
+do not spend effort widening bandwidth.** The AD8232's roughly 40 Hz heart-rate configuration,
+which looked like the obvious weakness, is not a limitation for this task.
+
+### This overturns my earlier 500 Hz hypothesis
+
+Earlier today I argued 100 Hz was the binding limit because a QRS complex spans only 8-10 samples
+at that rate, and started a 1.7 GB re-download of `records500` to test it. The bandwidth sweep
+contradicts that: if content above 15 Hz contributes almost nothing, content above 50 Hz (which
+is the only thing 500 Hz sampling would add) is very unlikely to help.
+
+**Recommendation: do not wait on the 500 Hz download.** It is not disproven, since we never tested
+above 50 Hz directly, but the prior for it mattering is now low. If it finishes on its own it is
+still worth one run to confirm. Recording the reversal here rather than deleting the earlier
+hypothesis, because the sequence of being wrong and then measuring it is the useful part.
+
 ## Open questions
 
 - Does more capacity or longer training close the gap to the targets, or is lead I at 100 Hz a

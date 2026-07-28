@@ -1,0 +1,49 @@
+{
+  "tag": "snr30",
+  "seed": 0,
+  "git": "cf9530e",
+  "args": {
+    "seed": 0,
+    "epochs": 40,
+    "bs": 128,
+    "lr": 0.003,
+    "width": 32,
+    "arch": "ecgnet",
+    "dropout": 0.2,
+    "strategy": "normalize",
+    "fixed_w": 20.0,
+    "tag": "snr30",
+    "test": false,
+    "degrade": "{\"snr_db\":30}",
+    "quiet": true
+  },
+  "params": 133730,
+  "age_scale": 16.63298797607422,
+  "device": "mps",
+  "platform": "macOS-26.5.2-arm64-arm-64bit",
+  "train_seconds": 29.0,
+  "best_epoch": 16,
+  "loss_weights": {
+    "age": 0.06012148878111699,
+    "sex": 1.0
+  },
+  "val": {
+    "age_mae": 9.7346830368042,
+    "age_rmse": 12.45878791809082,
+    "age_r": 0.6955198134049271,
+    "sex_auc": 0.7485733535160863,
+    "sex_acc": 0.6352171882297991,
+    "age_gap_mean": -0.713262140750885,
+    "age_gap_std": 12.4383544921875,
+    "gap_vs_age_r": -0.6118331147404092,
+    "n": 2141,
+    "age_mae_ci": [
+      9.417412495613098,
+      10.08183479309082
+    ],
+    "sex_auc_ci": [
+      0.7279179300113905,
+      0.7679916290132622
+    ]
+  }
+}

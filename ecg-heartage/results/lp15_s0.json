@@ -1,0 +1,49 @@
+{
+  "tag": "lp15",
+  "seed": 0,
+  "git": "cf9530e",
+  "args": {
+    "seed": 0,
+    "epochs": 40,
+    "bs": 128,
+    "lr": 0.003,
+    "width": 32,
+    "arch": "ecgnet",
+    "dropout": 0.2,
+    "strategy": "normalize",
+    "fixed_w": 20.0,
+    "tag": "lp15",
+    "test": false,
+    "degrade": "{\"lowpass_hz\":15}",
+    "quiet": true
+  },
+  "params": 133730,
+  "age_scale": 16.63298797607422,
+  "device": "mps",
+  "platform": "macOS-26.5.2-arm64-arm-64bit",
+  "train_seconds": 29.0,
+  "best_epoch": 22,
+  "loss_weights": {
+    "age": 0.06012148878111699,
+    "sex": 1.0
+  },
+  "val": {
+    "age_mae": 10.0255708694458,
+    "age_rmse": 12.834741592407227,
+    "age_r": 0.6766703649625805,
+    "sex_auc": 0.7502029941639178,
+    "sex_acc": 0.6730499766464269,
+    "age_gap_mean": -1.5735012292861938,
+    "age_gap_std": 12.737922668457031,
+    "gap_vs_age_r": -0.635633825658038,
+    "n": 2141,
+    "age_mae_ci": [
+      9.703835773468018,
+      10.423606300354004
+    ],
+    "sex_auc_ci": [
+      0.7292320941183992,
+      0.7691863301057313
+    ]
+  }
+}
