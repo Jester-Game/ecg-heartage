@@ -327,6 +327,48 @@ above 50 Hz directly, but the prior for it mattering is now low. If it finishes 
 still worth one run to confirm. Recording the reversal here rather than deleting the earlier
 hypothesis, because the sequence of being wrong and then measuring it is the useful part.
 
+## 2026-07-27: adversarial review found 7 code defects and 5 doc errors
+
+Two review agents were pointed at the work with instructions to assume it was broken. Both found
+real problems with numerical evidence. Recording which of our REPORTED results are affected:
+
+### Code defects
+
+| id | file | defect | affects reported results? |
+|---|---|---|---|
+| D1 | evaluate.py | `curve` groups by one degrade key and ignores the rest, so SNR-only runs get averaged with full-preset runs and the spread is mislabeled "sd across seeds" | **No.** Our tables were aggregated manually by tag, not with `curve`. |
+| D2 | evaluate.py | "clean baseline" line pools 14 runs across 4 architectures including a 5-epoch smoke test | **No.** Same reason. |
+| D3 | features.py | relative band powers include the DC bin in the numerator but not the denominator; a DC offset of 10 makes `relpow_0_5hz` read 401 | **No.** Latent: our data is z-scored so DC is ~0. Real for un-normalised input. |
+| D4 | degrade.py | the padlen comment is empirically false. padlen=999 is identical to padlen=300, and the residual edge error is 4.4x the in-window signal std in the first/last ~0.3 s. It cannot be padded away. | **Yes, mildly.** All three AD8232 presets carry edge artifacts the `clinical` arm does not. This biases CONSERVATIVELY: it makes degradation look slightly worse than it is, so the robustness finding is if anything understated. |
+| D5 | degrade.py | demo column labelled "meas SNR dB" is ~99% a band-limiting metric, not the requested SNR | **No.** Our correlation and RMS numbers came from an independent verification script. |
+| D6 | degrade.py | one NaN in the input silently destroys all 2000 output samples; no finiteness check although every other arg is validated | No, but unsafe for phase 4/5 hardware captures. |
+| D7 | features.py | `bootstrap_ci` swallows any ValueError and drops the resample with no count, so a CI from 3 survivors looks like a healthy one | No, but it is a silent-failure class bug. |
+
+The `snr_db` implementation itself was independently verified correct: per-record, power-based,
+20 dB requested gives 20.074 dB measured with sd 0.196, matching the predicted finite-length
+jitter of 0.19 dB.
+
+### Hardware doc errors
+
+24 prices were checked against live vendor pages and **every one matched to the cent**, including
+the odd-precision ones that look most like fabrication. Errors found:
+
+- **MATERIAL: leads-off detection is wrong for the two-pad build.** Per the AD8232 datasheet, DC
+  leads-off is "used in three-electrode configurations only"; AC leads-off is the two-electrode
+  mode and in it LOD- "is not used and remains in a logic low state". Parsing the SparkFun
+  SEN-12650 Eagle file shows R19 = 0 ohm to GND populated and R20 = DNP, so **the board ships
+  hardwired to DC mode, i.e. three electrodes**. Our BOM headlined a two-thumb-pad build and the
+  firmware checklist requires both LO+ and LO- to toggle, which cannot happen in a two-electrode
+  build. This would have cost real bench time to discover.
+- Pi 5 hole inset stated as "3.5 mm all round" and tagged VERIFIED. Width checks out
+  (56 - 49 = 7), length does not (85 - 58 = 27). Bosses placed from that table would be 20 mm out.
+- Three minor: a price citation inconsistency, a boss-OD example disagreeing with its own rule,
+  and a folder count that counted files as folders.
+
+All are being fixed. The lesson worth keeping: the adversarial pass earned its cost, and the two
+defects that mattered most were both cases of an unexamined assumption rather than a coding
+mistake.
+
 ## Open questions
 
 - Does more capacity or longer training close the gap to the targets, or is lead I at 100 Hz a

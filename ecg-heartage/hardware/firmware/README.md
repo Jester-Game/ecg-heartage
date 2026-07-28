@@ -6,11 +6,13 @@
 > bring-up, not measured results.
 >
 > What **has** been verified on this machine, with real output pasted below: the sketch compiles
-> cleanly as C++ under `g++ -Wall` against Arduino stubs, and its capture, filter, decimation and
-> z-score path was **executed on the host** and agrees with an independent numpy implementation
-> to 1e-5. The filter response and the aliasing argument were measured. `record_to_npz.py` was
+> cleanly as C++ under `g++ -Wall -Werror` against Arduino stubs, in **both leads-off modes**, and
+> its capture, filter, decimation and z-score path was **executed on the host** and agrees with an
+> independent numpy implementation to 1e-5. The leads-off refusal logic was exercised in both
+> modes. The filter response and the aliasing argument were measured. `record_to_npz.py` was
 > run end to end on the compiled sketch's actual output, and the resulting npz was fed through
-> `ECGNet`. See [What was and was not tested](#what-was-and-was-not-tested) for the precise
+> `ECGNet`. `tests/test_hardware_docs.py` re-runs the compile and the refusal checks in CI. See
+> [What was and was not tested](#what-was-and-was-not-tested) for the precise
 > boundary, which matters: the ESP32 timer calls were **stubbed out**, so they are compiled but
 > not validated.
 
@@ -178,32 +180,75 @@ against, not values read off a board that exists.
 | `3.3V` | `3V3` | AD8232 runs from roughly 2.0 to 3.5 V. Do **not** feed it 5 V. |
 | `GND` | `GND` | Single common ground. |
 | `OUTPUT` | `GPIO 34` | ADC1_CH6. Input-only pin, so firmware cannot accidentally drive it. |
-| `LO+` | `GPIO 32` | Digital in. HIGH means the LA electrode lost contact. |
-| `LO-` | `GPIO 33` | Digital in. HIGH means the RA electrode lost contact. |
+| `LO+` | `GPIO 32` | Digital in. Meaning depends on the leads-off mode, see below. In dc mode, HIGH means the `+IN` (LA) electrode lost contact; in ac mode, HIGH means *an* electrode lost contact. |
+| `LO-` | `GPIO 33` | Digital in. In dc mode, HIGH means the `-IN` (RA) electrode lost contact. **In ac mode this pin is unused and stays LOW forever.** |
 | `SDN` | `GPIO 25` | Active LOW shutdown. Held HIGH by the sketch. Optional; delete if absent. |
 
 **Use ADC1 pins only.** ADC2 is unavailable while WiFi is active on the ESP32, and a capture
 that intermittently fails to read is worse than one that never works.
 
+### Leads-off detection decides how many electrodes you have
+
+This is not a firmware preference. It is a property of the board, and getting it wrong wastes a
+bench session. From the AD8232 datasheet (Analog Devices, Rev. A, p.18-19):
+
+- **DC leads-off** "is used in three-electrode configurations only." It senses each input
+  separately, so it can say *which* electrode came off, by raising `LOD+` for `+IN` or `LOD-` for
+  `-IN`. It requires a third electrode driven by the right-leg-drive amplifier, because that is
+  the only thing holding the subject inside the in-amp's common-mode range. Selected by tying the
+  `AC/DC` pin to ground.
+- **AC leads-off** is the two-electrode mode. It injects a 100 kHz current through a conduction
+  path between the inputs (two 10 MOhm resistors returned to `REFOUT` or `RLD`) and watches the
+  impedance. It "is able to determine only that an electrode has lost its connection, not which
+  one. During such an event, the LOD+ pin goes high. In this mode, the LOD- pin is not used and
+  remains in a logic low state." Selected by tying `AC/DC` to the positive supply rail.
+
+**The SparkFun SEN-12650 ships strapped for dc mode**, so out of the box it is a three-electrode
+board. Verified by parsing `Hardware/AD8232_Heart_Rate_Monitor.sch` from SparkFun's own GitHub
+repo: `R19` is a populated 0 ohm from the `AC/!DC` pin to `GND`, and `R20`, the 0 ohm that would
+pull the same pin to `3.3V`, is marked DNP. The same file shows the two 10 MOhm input bias
+resistors returned to `+VS` through a populated `R17`, which is the dc-mode pull-up arrangement,
+not the ac-mode bias path.
+
+So there are exactly two supported topologies, and the sketch's `LEADS_OFF_MODE` must match the
+one you built:
+
+| | **A: three electrodes, dc mode** (default) | **B: two electrodes, ac mode** |
+|---|---|---|
+| Electrodes | RA, LA, plus a driven RL contact | RA, LA only |
+| Board change | none | move the `AC/DC` strap from `R19` to `R20`, and re-terminate the 10 MOhm bias pair off `+VS` onto `REFOUT` or `RLD` |
+| Sketch | `#define LEADS_OFF_MODE LEADS_OFF_DC` | `#define LEADS_OFF_MODE LEADS_OFF_AC` |
+| What leads-off tells you | which electrode came off | that one came off, not which |
+| `LO-` | carries information | permanently LOW, ignored by the sketch |
+| Common-mode rejection | RLD actively drives the body | no driven electrode; worse mains rejection |
+
+**Option A is the recommended build**, and `hardware/BOM.md` is costed for it. Option B is the
+one that makes a pure two-thumb-pad device possible, and it costs you two soldering reworks on a
+0603 part plus the ability to name the failing electrode. Do not attempt a two-pad build on an
+unmodified board: dc leads-off in a two-electrode circuit has no defined behaviour, since there
+is nothing holding the subject in the common-mode range.
+
 ### Electrodes
 
-| Electrode | Handheld placement |
-|---|---|
-| RA (right arm) | right thumb pad |
-| LA (left arm) | left thumb pad |
-| RL (right leg) | **open design question, see below** |
+| Electrode | Handheld placement | Required in |
+|---|---|---|
+| RA (right arm) | right thumb pad | both topologies |
+| LA (left arm) | left thumb pad | both topologies |
+| RL (right leg) | third contact the palm or fingers rest on | **topology A (the default)** |
 
 Lead I is `LA - RA`, which is why a two-thumb grip approximates it. RL is not a measurement
 electrode; it is the driven reference that gives the AD8232's right-leg drive somewhere to push
-common-mode interference. **A two-pad handheld has nowhere to put it.** Common approaches are a
-third contact under the palm or a split pad under one thumb. This is unresolved here and needs to
-be settled empirically on the bench, because it directly affects mains rejection.
+common-mode interference. In topology A it is mandatory, not an upgrade: dc leads-off needs it,
+and so does the in-amp's common-mode range. Where exactly it goes is still an ergonomic question
+(a contact under the palm, a band around one finger, a third pad on the underside), and it
+directly affects mains rejection, so settle it on the bench and write down what you chose.
 
 This is also precisely the gap `src/degrade.py` says simulation cannot close. Its module
 docstring is explicit that the lead vector is hardware-only: a thumb-to-thumb grip is not true
 lead I, and no filtering turns one into the other. Whatever RL arrangement is chosen becomes part
 of the answer to the project's actual research question, so record the decision rather than
-treating it as an implementation detail.
+treating it as an implementation detail. The sketch emits `leads_off=` and `electrodes=` with
+every record for exactly that reason, and `record_to_npz.py` carries both into the npz.
 
 ### Safety
 
@@ -266,8 +311,8 @@ The sketch aborts, with a machine-readable `#ERROR` line, on any of:
 
 | Condition | Why it is fatal rather than a warning |
 |---|---|
-| `LO+` or `LO-` HIGH at start | No contact, so there is nothing to record. |
-| Either lead goes off mid-capture | The amplifier rails; the resulting step dominates the z-score and becomes the loudest feature in the record. Checked every single sample, not just at the start. |
+| Leads-off asserted at start: `LO+` or `LO-` HIGH in dc mode, `LO+` HIGH alone in ac mode | No contact, so there is nothing to record. The mode decides which pins are even meaningful; see the leads-off section above. |
+| Leads-off asserted mid-capture | The amplifier rails; the resulting step dominates the z-score and becomes the loudest feature in the record. Checked every single sample, not just at the start. |
 | Any missed timer tick | The sampling grid is no longer uniform, so the record's effective rate and time base are unknown. |
 | Raw ADC standard deviation below 2 LSB | Z-scoring divides by roughly zero and turns quantisation noise into a convincing-looking waveform. |
 
@@ -286,9 +331,10 @@ exclusion criterion later.
 ```
 #ECG-HEARTAGE v1
 #fs_out=100 n=1000 fs_raw=500 decim=5 taps=129 cut_hz=40.0
-#adc_mean=2074.8 adc_sd=159.84 adc_min=1711 adc_max=2954 clipped=0
+#leads_off=dc electrodes=3
+#adc_mean=2092.3 adc_sd=144.23 adc_min=2009 adc_max=2967 clipped=0
 #BEGIN
-0.073764,0.048884,0.151771,0.194106,0.147388,0.320184,0.330184,0.290488,0.580029,0.692086
+-0.315702,-0.300877,-0.313111,-0.287251,-0.103886,0.889420,3.641563,6.056299,4.878077,1.791590
 ...  (100 lines of 10 comma-separated values)
 #END n=1000
 ```
@@ -300,7 +346,9 @@ declared count in the `#END` line let the host fail loudly instead. Values are 1
 because a single 12 KB line is a good way to overflow a host-side line buffer.
 
 Comment lines carry the device configuration and diagnostics, and `record_to_npz.py` harvests
-every `key=value` pair into the npz so a recording stays self-describing.
+every `key=value` pair into the npz so a recording stays self-describing. `leads_off=` and
+`electrodes=` are in there because a three-electrode gel capture and a two-pad dry capture are
+different experiments, and the npz is the only artifact that will still remember which was which.
 
 ---
 
@@ -341,51 +389,68 @@ boot. The table above is that output. Worst-case gain above 50 Hz: -56.75 dB.
 but the sketch is ordinary C++, so it was compiled with `g++ -std=c++17 -O2 -Wall` against a set
 of Arduino/ESP32 stubs (`analogRead` fed from a file of ADC codes, `digitalRead` returning a
 settable leads-off state, the critical-section macros standing in for the timer having fired).
-It built with no errors and no warnings, and `record()` ran to completion on 5128 synthetic ADC
-codes with `missed_ticks=0`.
+**Both leads-off modes** were built (`-DLEADS_OFF_MODE=1` selects ac), each with no errors and no
+warnings, and `record()` ran to completion on 5128 synthetic ADC codes with `missed_ticks=0`.
 
 Its 1000 emitted samples were then compared against a completely separate numpy implementation
-of the same pipeline:
+of the same pipeline. Identical in both modes, which is the point: the mode changes which pins
+are polled and nothing about the signal path.
 
 ```
 samples: sketch=1000  numpy=1000
-max abs diff  1.000e-05
-mean abs diff 2.155e-06
-corr          0.999999999996
-sketch z-score: mean=-2.000e-09 std=1.000000
+max abs diff  1.217e-05
+mean abs diff 2.734e-06
+corr          0.999999999994
+sketch z-score: mean=-6.000e-09 std=1.000000
 ```
 
 The residual is float32-versus-float64 rounding, which is what it should be. This confirms the
 filter design, the valid-convolution indexing, the stride-5 decimation and the z-score are all
 doing what the numpy model says they do. The sketch's own diagnostic line
-(`adc_mean=2074.8 adc_sd=159.84 adc_min=1711 adc_max=2954 clipped=0`) also matched numpy exactly.
+(`adc_mean=2092.3 adc_sd=144.23 adc_min=2009 adc_max=2967 clipped=0`) also matched numpy exactly.
 
-**The leads-off refusal path** was exercised by rebuilding the harness with `LO+` held HIGH:
+**The leads-off refusal paths, in both modes**, exercised by rebuilding the harness with the
+stubbed `LO+` / `LO-` states forced. This is the check that catches the topology error: in ac
+mode a stuck-low `LO-` must not be able to block a recording, because in ac mode it is stuck low
+by design.
 
 ```
-#ERROR leads_off (LO+ or LO- is high); grip both pads and retry
-[fail] device refused to record: #ERROR leads_off (LO+ or LO- is high); grip both pads and retry
+dc build, LO+ high:
+#ERROR leads_off lo_p=1 lo_m=0 (lo_p high = LA/+IN off, lo_m high = RA/-IN off); reseat all three electrodes and retry
+
+dc build, LO- high only:
+#ERROR leads_off lo_p=0 lo_m=1 (lo_p high = LA/+IN off, lo_m high = RA/-IN off); reseat all three electrodes and retry
+
+ac build, LO+ high:
+#ERROR leads_off lo_p=1 (ac mode reports that an electrode is off, not which one); grip both pads and retry
+
+ac build, LO- high only:   -> records normally, LO- is not a leads-off signal in this mode
+#ECG-HEARTAGE v1
+#fs_out=100 n=1000 fs_raw=500 decim=5 taps=129 cut_hz=40.0
+#leads_off=ac electrodes=2
 ```
 
-**`record_to_npz.py` end to end** on the compiled sketch's actual output, and separately on a
-synthetic capture built in numpy:
+**`record_to_npz.py` end to end** on the compiled sketch's actual output:
 
 ```
 $ python3 record_to_npz.py --from-file harness_out.csv --out from_sketch.npz --age 34 --sex 0
 [ok]   samples      1000 @ 100 Hz = 10.00 s
-[ok]   z-score      mean=-7.63e-09  std=1.000000
-[ok]   range        [-1.912, +4.838]
-[ok]   device       adc_max=2954 adc_mean=2074.8 adc_min=1711 adc_sd=159.84 clipped=0 cut_hz=40.0 decim=5 fs_out=100 fs_raw=500 n=1000 n_out=1000 n_raw=5128 taps=129
+[ok]   z-score      mean=-5.72e-09  std=1.000000
+[ok]   range        [-0.322, +6.102]
+[ok]   device       adc_max=2967 adc_mean=2092.3 adc_min=2009 adc_sd=144.23 clipped=0 cut_hz=40.0 decim=5 electrodes=3 fs_out=100 fs_raw=500 leads_off=dc n=1000 taps=129
 [ok]   labels       age=34 sex=0 (male)
 [ok]   wrote        from_sketch.npz  X float32 (1, 1000)
 ```
+
+Note `electrodes=3 leads_off=dc` in the harvested device metadata: the topology now travels with
+the recording instead of living only in someone's memory of how the bench was wired.
 
 **The resulting npz feeds `ECGNet` directly**, and its `X` matches the PTB-XL training array's
 dtype and trailing dimension:
 
 ```
 npz keys: ['X', 'age', 'device_meta', 'fs', 'sex', 'source']
-X (1, 1000) float32  mean=-7.63e-09 std=1.000000
+X (1, 1000) float32  mean=-5.72e-09 std=1.000000
 PTB-XL X: (21506, 1000) float32   recording X: (1, 1000) float32
 same trailing dim / dtype: True
 ECGNet forward on the recording -> age (1,) sex (1,)
@@ -401,11 +466,11 @@ $ ... --from-file capture_trunc.csv        # cut off before #END
 [fail] no complete record found (missing '#BEGIN' ... '#END'). The capture is truncated, or the device never started.
 
 $ ... --from-file capture_err.csv          # device emitted #ERROR
-[fail] device refused to record: #ERROR leads_off (LO+ or LO- is high); grip both pads and retry
+[fail] device refused to record: #ERROR leads_off lo_p=0 lo_m=1 (lo_p high = LA/+IN off, lo_m high = RA/-IN off); reseat all three electrodes and retry
 
 $ ... --from-file capture_unnorm.csv       # firmware forgot to z-score
 [warn] received record is not unit-normal (mean=+1.50e+03 std=200.000000); renormalising here, but check the firmware
-[ok]   z-score      mean=-2.29e-08  std=1.000000
+[ok]   z-score      mean=-1.53e-08  std=1.000000
 ```
 
 **pyserial degradation**, tested under genuinely real conditions since pyserial is not installed
@@ -442,8 +507,14 @@ $ python3 record_to_npz.py --port /dev/tty.usbserial-0001 --out x.npz
   write-up.
 - **The AD8232's actual analog band** on whatever breakout gets used. The 0.5 to 40 Hz figure is
   carried over from `src/degrade.py` for project consistency, not read off a schematic.
+- **The ac-mode rework (topology B).** The mode selection itself is documented in the datasheet
+  and the SparkFun strap resistors were read out of the vendor's own schematic, so *what to
+  change* is verified. **Whether the reworked board then behaves** is not: nobody here has lifted
+  `R19`, fitted `R20`, re-terminated the 10 MOhm bias pair, and watched `LO+` toggle. Neither is
+  the leads-off strapping of the generic clone boards, which nobody here has a schematic for. If
+  you go down that road, treat step 2 of the bring-up checklist as the acceptance test.
 - **Anything involving a human body**: contact impedance, the real EMG level from a sustained
-  grip, whether the RL reference question above has a workable answer, and whether a thumb-grip
+  grip, where the RL contact should actually sit for a comfortable grip, and whether a thumb-grip
   trace looks anything like lead I.
 
 That last group is the whole reason phases 4 and 5 exist in `ROADMAP.md`. This firmware is the
@@ -455,12 +526,23 @@ instrument for answering those questions, not evidence about them.
 
 Ordered so that each step's failure mode is unambiguous.
 
+0. **Settle the topology before anything else.** Read the `AC/DC` strap on your board (on a
+   SparkFun SEN-12650 it is `R19` versus `R20`) and set `LEADS_OFF_MODE` in the sketch to match.
+   Then confirm the boot banner's `#config leads_off=... electrodes=...` line says what you
+   expect. Every check below has a different pass condition in the two modes, and a mismatch here
+   makes step 2 unpassable for reasons that have nothing to do with your wiring.
 1. Compile and flash with nothing connected to `OUTPUT`. Confirm the boot banner and that `s`
    returns a `#STATUS` line.
-2. With no electrodes attached, confirm `lo_p` and `lo_m` both read 1, and that `r` refuses with
+2. With no electrodes attached, confirm the leads-off pins are asserted and that `r` refuses with
    `#ERROR leads_off`. Leads-off detection failing open is the worst case, because it lets bad
    records through silently.
-3. Attach electrodes to yourself, battery powered. Confirm `lo_p` and `lo_m` both drop to 0.
+   - **dc mode:** `lo_p` and `lo_m` should both read 1.
+   - **ac mode:** `lo_p` should read 1 and `lo_m` should read **0**. A `lo_m` that never leaves 0
+     is correct here and is not evidence of a fault; the pin is not driven in this mode.
+3. Attach electrodes to yourself, battery powered. In dc mode confirm `lo_p` and `lo_m` both drop
+   to 0; in ac mode confirm `lo_p` drops to 0 and ignore `lo_m`. In dc mode, remember the third
+   electrode: with RA and LA on but RL off, the subject's common-mode potential is undefined and
+   the readings are not meaningful even if leads-off happens to clear.
 4. Run `r` and confirm `missed_ticks` never appears. If it does, the loop is not keeping up and
    nothing downstream is trustworthy until it is fixed.
 5. Check `adc_mean` sits near mid-rail (roughly 2048 with 12-bit and 11 dB attenuation) and

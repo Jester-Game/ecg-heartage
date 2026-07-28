@@ -1,6 +1,6 @@
 {
   "script": "src/features.py",
-  "git": "451d6c1",
+  "git": "e36ef0b",
   "seed": 0,
   "n_records": 21506,
   "n_train": 17201,
@@ -23,8 +23,8 @@
     "skewness",
     "kurtosis"
   ],
-  "extract_seconds": 4.2,
-  "total_seconds": 31.4,
+  "extract_seconds": 3.8,
+  "total_seconds": 28.4,
   "detection_failures": {
     "zero_r_peaks": 0,
     "fewer_than_2_peaks_no_hr": 2,
@@ -70,6 +70,13 @@
       0.6002770904353045,
       0.6461160897413716
     ]
+  },
+  "bootstrap_resamples_discarded": {
+    "age_mae_ridge_ci": 0,
+    "age_mae_gbr_ci": 0,
+    "sex_auc_logreg_ci": 0,
+    "sex_auc_gbc_ci": 0,
+    "n_boot": 1000
   },
   "cnn_val_reference": {
     "n_seeds": 3,

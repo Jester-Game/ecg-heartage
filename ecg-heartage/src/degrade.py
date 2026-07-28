@@ -16,6 +16,35 @@ content above 50 Hz, because PTB-XL records100 is already sampled at 100 Hz. Rea
 well past 100 Hz; here we only model the part of it that survives into a 100 Hz recording.
 Those gaps are exactly what the phase 4/5 hardware work exists to close.
 
+KNOWN LIMITATION: THE EDGES OF A HIGH-PASSED RECORD ARE NOT FAITHFUL
+Every record is a 10 s window cut out of a longer recording, and the samples before and after
+that window are simply gone. A 0.5 Hz high-pass has a settling time of roughly
+1/(2*pi*fc) = 0.3 s (30 samples at 100 Hz), so its output near either boundary depends on data
+we do not have. filtfilt invents that data by odd-reflecting the record about its endpoints.
+This is a fabrication, not a reconstruction, and no amount of padding fixes it. Measured on the
+first 200 records of data/ptbxl_leadI.npz with highpass_hz=0.5 and lowpass_hz=40:
+
+    RMS(filtered - clean) over the whole record : 0.4056 (scipy default pad)
+                                                  0.3855 (padlen=300, what we use)
+                                                  0.3855 (padlen=999, the maximum possible)
+
+So tripling the pad past 3 s changes the result by 1.3e-4 relative, and going from scipy's
+default to 3 s buys 5.0% of whole-record RMS error. Meanwhile the error that remains is
+concentrated at the boundaries: with padlen=300 the RMS error over the first and last 30
+samples is 0.96, against 0.31 over the interior and against a per-record signal std of 1.0 (the
+data are z-scored). That is a 3.1x edge-to-interior ratio, and the worst 5% of records see a
+peak edge error of 3.8x their own std. Padding cannot remove it because it is inherent to
+filtering a truncated window, not an artifact of how much pad we supply.
+
+CONSEQUENCE FOR THE EXPERIMENTS
+Every preset with highpass_hz=0.5 (all three ad8232_* arms) emits records whose first and last
+~30 to 100 samples are not a faithful model of what that front-end would produce on a
+continuous signal. The 'clinical' arm applies no filter at all and therefore has no such
+artifact. The two arms consequently differ at the edges for a reason that has nothing to do
+with the AD8232, which is a confound the model can in principle learn. Treat any
+clinical-vs-degraded gap smaller than the edge effect with suspicion, and if that becomes the
+binding uncertainty, the fix is to degrade a longer window and crop, not to pad harder.
+
 SIGNAL CHAIN ORDER (and why)
 A real device applies these in a fixed physical order, and the order changes the answer:
 
@@ -115,9 +144,15 @@ def _bandlimit(
     if lowpass_hz is None and highpass_hz is None:
         return y
     nyq = fs / 2.0
-    # A 0.5 Hz high-pass has a settling time of roughly 1/(2*pi*fc) = 0.3 s, i.e. 30 samples at
-    # 100 Hz. sosfiltfilt's default pad is only a handful of samples, which leaves a visible
-    # transient at both ends of every 10 s record. Three seconds of pad kills it.
+    # Three seconds of pad, chosen for a small measured improvement, NOT because it removes the
+    # edge transient. It does not. On the first 200 records of ptbxl_leadI.npz at 0.5-40 Hz,
+    # moving from sosfiltfilt's default pad to padlen=300 lowers whole-record RMS error from
+    # 0.4056 to 0.3855 (5.0%), and padlen=999 gives 0.3855 as well: past ~3 s the pad stops
+    # mattering to 4 significant figures. What remains is an edge error of 0.96 RMS over the
+    # first and last 30 samples against 0.31 in the interior, on data whose std is 1.0. That
+    # residual is inherent to high-passing a truncated 10 s window (the samples outside the
+    # window do not exist, so filtfilt reflects the record instead) and cannot be padded away.
+    # See KNOWN LIMITATION in the module docstring for what it means for the results.
     padlen = min(int(3 * fs), y.shape[-1] - 1)
     if highpass_hz is not None:
         sos = signal.butter(FILTER_ORDER, highpass_hz / nyq, btype="highpass", output="sos")
@@ -256,7 +291,8 @@ def degrade_batch(
     stray re-normalization.
 
     Args:
-        X: float array (N, L). Assumed already per-record z-scored, as data/ptbxl_leadI.npz is.
+        X: float array (N, L), all samples finite. Assumed already per-record z-scored, as
+            data/ptbxl_leadI.npz is.
         fs: sample rate in Hz. PTB-XL records100 is 100 Hz, so Nyquist is 50 Hz.
         seed: controls every random draw. Each effect gets its own independent sub-stream, so
             enabling EMG does not change the baseline-wander realisation. That keeps ablations
@@ -274,8 +310,13 @@ def degrade_batch(
         float32 array of the same shape as X.
 
     Raises:
-        ValueError: on a cutoff at or above Nyquist, a negative amplitude, a non-integer bit
-            depth, an inverted pass band, or wander_hz supplied without wander_amp.
+        ValueError: on a non-finite sample in X, a cutoff at or above Nyquist, a negative
+            amplitude, a non-integer bit depth, an inverted pass band, or wander_hz supplied
+            without wander_amp.
+
+    Note:
+        With highpass_hz set, the first and last ~30 to 100 samples of each record are not a
+        faithful model of the front-end. See KNOWN LIMITATION in the module docstring.
     """
     X = np.asarray(X)
     if X.ndim != 2:
@@ -284,6 +325,21 @@ def degrade_batch(
         raise ValueError(f"records must have at least 3 samples, got L={X.shape[1]}")
     if not np.isfinite(fs) or fs <= 0:
         raise ValueError(f"fs must be a positive sample rate in Hz, got {fs!r}")
+    # A single NaN or Inf does not stay local: filtfilt convolves it across the whole record and
+    # the final z-score then propagates it to every sample of every record in the batch (one NaN
+    # plus one Inf in a 2x1000 input produced 2000 of 2000 non-finite outputs). The corrupted
+    # array is still float32 of the right shape, so it trains without complaint and silently
+    # poisons the results table. Phase 4/5 hardware captures are exactly where dropped samples
+    # and disconnected-lead gaps arrive, so refuse them here instead of downstream.
+    finite = np.isfinite(X)
+    if not finite.all():
+        bad_rows = np.flatnonzero(~finite.all(axis=-1))
+        raise ValueError(
+            f"X contains {int((~finite).sum())} non-finite sample(s) (NaN or Inf) in "
+            f"{bad_rows.size} of {X.shape[0]} record(s); first affected record index is "
+            f"{int(bad_rows[0])}. Filtering and re-normalization would spread these across the "
+            "whole batch, so clean or drop the affected records before degrading them."
+        )
 
     # Validate everything before touching data, so a typo in a sweep config fails in
     # milliseconds instead of after filtering 21k records.
@@ -445,19 +501,40 @@ def _rowwise_corr(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def _demo(n_records: int = 200) -> None:
-    """Run every preset over a slice of the real dataset and report how much survives."""
+    """Run every preset over a slice of the real dataset and report how much survives.
+
+    Two different dB columns, because one number cannot answer both questions.
+
+    "waveform fidelity dB" is measure_snr_db(clean, full pipeline): it treats EVERY deviation
+    from the clinical record as noise, including the band-limiting, which is a deliberate
+    modelling choice rather than a defect. It is therefore NOT the SNR that snr_db sets, and it
+    must not be quoted as one. For ad8232_good, which requests snr_db=25, this column reads
+    ~9.9 dB, and it still reads ~10.1 dB with the white noise switched off entirely: about 99%
+    of what it measures is the 0.5-40 Hz band limit, not noise.
+
+    "noise-stage SNR dB" isolates the stage the sweeps actually control: the same snr_db, run
+    alone with renormalize=False, so the only difference from clean is the added white noise.
+    That column should reproduce the requested snr_db to a few tenths of a dB, and is the number
+    to quote when saying "at 15 dB SNR the model does X".
+    """
     from pathlib import Path
 
     path = Path(__file__).resolve().parents[1] / "data" / "ptbxl_leadI.npz"
     X = np.load(path)["X"][:n_records]
     print(f"{path.name}: {X.shape} {X.dtype}  (first {n_records} records)")
-    print(f"{'preset':<16}{'r mean':>9}{'r med':>9}{'r min':>9}{'r p05':>9}{'meas SNR dB':>13}")
+    print(f"{'preset':<16}{'r mean':>9}{'r med':>9}{'r min':>9}{'r p05':>9}"
+          f"{'waveform fidelity dB':>22}{'noise-stage SNR dB':>20}")
     for name, cfg in PRESETS.items():
         deg = degrade_batch(X, fs=100, seed=0, **cfg)
         r = _rowwise_corr(X, deg)
-        snr = measure_snr_db(X, deg)
+        fidelity = np.median(measure_snr_db(X, deg))
+        if cfg.get("snr_db") is None:
+            noise_only = "n/a"  # the clinical arm adds no white noise at all
+        else:
+            iso = degrade_batch(X, fs=100, seed=0, snr_db=cfg["snr_db"], renormalize=False)
+            noise_only = f"{np.median(measure_snr_db(X, iso)):.2f}"
         print(f"{name:<16}{r.mean():>9.4f}{np.median(r):>9.4f}{r.min():>9.4f}"
-              f"{np.percentile(r, 5):>9.4f}{np.median(snr):>13.2f}")
+              f"{np.percentile(r, 5):>9.4f}{fidelity:>22.2f}{noise_only:>20}")
 
     # The bit-depth prediction, checked in isolation on real data.
     for bits in (16, 12, 8, 6):

@@ -159,11 +159,17 @@ peers** instead, which is what the model actually supports.
 bash scripts/download_ptbxl.sh      # ~1.7 GB
 python3 src/prepare_data.py         # 30 s -> data/ptbxl_leadI.npz
 python3 src/verify_data.py          # integrity + leakage checks
-python3 -m pytest tests/ -q         # 108 tests
+python3 -m pytest tests/ -q         # 173 tests
 python3 src/train_baseline.py --seed 0            # ~30 s on Apple MPS
 python3 src/features.py                            # confound baseline
 python3 src/final_eval.py                          # held-out test, run once
 ```
 
-Degradation runs use `--degrade '{"snr_db":15,"lowpass_hz":40}'` or a preset from
-`src.degrade.PRESETS`.
+Degradation runs use a preset from `src.degrade.PRESETS`, or a single-axis config such as
+`--degrade '{"snr_db":15}'`.
+
+A note on plotting: `evaluate.py curve --param snr_db` deliberately admits only runs whose degrade
+config varies that one key, so a two-axis config like `'{"snr_db":15,"lowpass_hz":40}'` is excluded
+unless you pass `--hold-fixed lowpass_hz=40`. That strictness is intentional. An earlier version
+silently averaged single-axis runs together with full-preset runs and labelled the spread "sd
+across seeds", which produced a distorted curve.

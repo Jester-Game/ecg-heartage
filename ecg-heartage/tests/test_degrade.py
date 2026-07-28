@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from scipy import signal
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -348,9 +349,168 @@ def test_bad_shape_raises():
         degrade_batch(np.zeros(LEN, dtype=np.float32), fs=FS, snr_db=20.0)
 
 
+# --------------------------------------------------------------------------- non-finite input
+def _with_bad_samples() -> np.ndarray:
+    x = synthetic_ecg(n=2).astype(np.float64)
+    x[0, 10] = np.nan
+    x[1, 500] = np.inf
+    return x
+
+
+def test_non_finite_input_raises():
+    """One NaN must not be allowed to become 2000 NaNs.
+
+    Regression for D6. Before the check, a 2x1000 input carrying one NaN and one Inf came back
+    with all 2000 samples non-finite: filtfilt convolves the bad sample across the record and
+    the closing z-score (mean and std of a NaN-bearing row) spreads it to everything else. The
+    result was still float32 of the right shape, so nothing downstream noticed.
+    """
+    with pytest.raises(ValueError, match="non-finite"):
+        degrade_batch(_with_bad_samples(), fs=FS, seed=0, **PRESETS["ad8232_typical"])
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_single_bad_sample_raises(bad):
+    x = synthetic_ecg(n=3).astype(np.float64)
+    x[1, 42] = bad
+    with pytest.raises(ValueError, match="non-finite"):
+        degrade_batch(x, fs=FS, seed=0, snr_db=20.0)
+
+
+def test_non_finite_message_locates_the_damage():
+    """The message has to be actionable: how many, and which record to look at."""
+    x = synthetic_ecg(n=4).astype(np.float64)
+    x[2, 7] = np.nan
+    with pytest.raises(ValueError) as excinfo:
+        degrade_batch(x, fs=FS, seed=0, bits=12)
+    msg = str(excinfo.value)
+    assert "1 non-finite" in msg
+    assert "1 of 4 record(s)" in msg
+    assert "index is 2" in msg
+
+
+def test_non_finite_rejected_even_with_no_effects():
+    """The identity path validates too, or the 'clinical' arm would smuggle NaNs into training.
+
+    Every other argument is checked before the early return; X must be as well, otherwise the
+    reference arm of every experiment is the one path with no input validation.
+    """
+    with pytest.raises(ValueError, match="non-finite"):
+        degrade_batch(_with_bad_samples(), fs=FS, seed=0)
+    with pytest.raises(ValueError, match="non-finite"):
+        degrade_batch(_with_bad_samples(), fs=FS, seed=0, **PRESETS["clinical"])
+
+
+def test_finite_input_still_passes():
+    """Guard against the check being over-eager on legitimate data."""
+    x = synthetic_ecg(n=4)
+    y = degrade_batch(x, fs=FS, seed=0, **PRESETS["ad8232_poor"])
+    assert np.isfinite(y).all()
+
+
+# --------------------------------------------------------------------------- edge transient
+def test_padding_does_not_remove_the_highpass_edge_transient():
+    """Regression for D4: the padlen comment used to claim 3 s of pad "kills" the transient.
+
+    It does not. This pins the two facts the corrected comment now states, so that anyone who
+    later "fixes" the edges by enlarging padlen sees it fail rather than believing it worked:
+      1. padlen=300 and the largest legal pad give effectively the same answer;
+      2. a large edge error survives either way.
+    """
+    x = synthetic_ecg(n=16).astype(np.float64)
+    sos = signal.butter(2, 0.5 / (FS / 2), btype="highpass", output="sos")
+
+    ours = signal.sosfiltfilt(sos, x, axis=-1, padlen=int(3 * FS))
+    maximal = signal.sosfiltfilt(sos, x, axis=-1, padlen=x.shape[-1] - 1)
+    rel = np.sqrt(np.mean((ours - maximal) ** 2)) / np.sqrt(np.mean(ours**2))
+    assert rel < 1e-3, f"padding past 3 s should barely matter, relative RMS change {rel:.2e}"
+
+    k = 30  # ~0.3 s, the 0.5 Hz settling time
+    for name, y in (("padlen=300", ours), ("maximal pad", maximal)):
+        err = y - x
+        edge = np.sqrt(np.mean(np.concatenate([err[:, :k], err[:, -k:]], axis=1) ** 2))
+        interior = np.sqrt(np.mean(err[:, k:-k] ** 2))
+        assert edge > 2.0 * interior, (
+            f"{name}: edge error {edge:.3f} should still dominate the interior {interior:.3f}"
+        )
+
+
+def test_edge_transient_only_affects_the_highpassed_arm():
+    """The 'clinical' and ad8232_* arms differ at the edges, and that difference is a confound.
+
+    Documented in the module docstring under KNOWN LIMITATION. Asserting it here keeps the
+    docstring honest: if someone later crops or otherwise fixes the edges, this test fails and
+    the docstring must be updated with it.
+    """
+    x = synthetic_ecg(n=16)
+    clinical = degrade_batch(x, fs=FS, seed=0, **PRESETS["clinical"])
+    np.testing.assert_array_equal(clinical, x)  # no filter, so no transient by construction
+
+    filtered = degrade_batch(x, fs=FS, seed=0, highpass_hz=0.5, renormalize=False)
+    err = np.asarray(filtered, dtype=np.float64) - np.asarray(x, dtype=np.float64)
+    k = 30
+    edge = np.sqrt(np.mean(np.concatenate([err[:, :k], err[:, -k:]], axis=1) ** 2))
+    assert edge > 0.5 * float(np.asarray(x, dtype=np.float64).std()), (
+        f"edge error {edge:.3f} is meant to be a substantial fraction of the signal std; "
+        "if this shrank, the KNOWN LIMITATION block in degrade.py is now overstated"
+    )
+
+
 def test_bad_fs_raises():
     with pytest.raises(ValueError):
         degrade_batch(synthetic_ecg(n=2), fs=0, lowpass_hz=10.0)
+
+
+# --------------------------------------------------------------------------- reported metrics
+def test_full_pipeline_fidelity_is_not_the_requested_snr():
+    """Regression for D5: the demo used to print this quantity under the header "meas SNR dB".
+
+    measure_snr_db(clean, full pipeline) counts band-limiting and re-normalization as "noise",
+    so for a preset requesting 25 dB it reports about 10 dB, and it reports nearly the same
+    value with the white noise removed entirely. A reader who quotes it as an SNR is quoting a
+    band-limiting metric. This test pins that gap so the column cannot quietly be relabelled
+    back.
+    """
+    x = synthetic_ecg(n=32)
+    cfg = dict(PRESETS["ad8232_good"])
+    requested = cfg["snr_db"]
+
+    with_noise = np.median(measure_snr_db(x, degrade_batch(x, fs=FS, seed=0, **cfg)))
+    no_noise_cfg = {k: v for k, v in cfg.items() if k != "snr_db"}
+    without_noise = np.median(measure_snr_db(x, degrade_batch(x, fs=FS, seed=0, **no_noise_cfg)))
+
+    assert with_noise < requested - 10.0, (
+        f"fidelity {with_noise:.2f} dB should sit far below the requested {requested} dB; "
+        "if it no longer does, the two demo columns may have converged"
+    )
+    assert abs(with_noise - without_noise) < 2.0, (
+        f"turning the white noise off moved this metric from {with_noise:.2f} to "
+        f"{without_noise:.2f} dB, so it is dominated by band-limiting, not noise"
+    )
+
+
+@pytest.mark.parametrize("name", ["ad8232_good", "ad8232_typical", "ad8232_poor"])
+def test_noise_stage_alone_reproduces_requested_snr(name):
+    """The honest column: measured on the noise stage by itself, snr_db means what it says."""
+    x = synthetic_ecg(n=32)
+    requested = PRESETS[name]["snr_db"]
+    iso = degrade_batch(x, fs=FS, seed=0, snr_db=requested, renormalize=False)
+    got = float(np.median(measure_snr_db(x, iso)))
+    assert abs(got - requested) < 0.3, f"{name}: isolated noise stage gave {got:.2f} dB"
+
+
+def test_demo_labels_both_columns_honestly(capsys):
+    """The header is the part a reader copies into a results table, so assert on it directly."""
+    import degrade as dg
+
+    data = Path(__file__).resolve().parents[1] / "data" / "ptbxl_leadI.npz"
+    if not data.exists():
+        pytest.skip(f"{data.name} not present")
+    dg._demo(n_records=8)
+    header = capsys.readouterr().out.splitlines()[1]
+    assert "waveform fidelity dB" in header
+    assert "noise-stage SNR dB" in header
+    assert "meas SNR dB" not in header, "the mislabeled header is back"
 
 
 def test_measure_snr_db_matches_hand_calculation():

@@ -18,8 +18,20 @@ Subcommands
               Exposes whether the model is much worse for some group.
   saliency    1D Grad-CAM (or gradient-times-input) over the age head for a few val records,
               saved to results/figures/saliency.png.
-  curve       age MAE versus a degradation parameter, with error bars across seeds,
-              saved to results/figures/degradation.png.
+  curve       age MAE versus ONE degradation parameter, with error bars across seeds,
+              saved to results/figures/degradation.png. Only runs whose degrade config varies
+              that parameter alone are admitted; everything rejected is printed with its reason.
+
+Comparability rules
+-------------------
+Every number in this file is an average over a set of runs, and an average is only meaningful if
+the runs are replicates of each other. Two rules are enforced rather than assumed:
+
+  * `aggregate` refuses to average seeds of one tag whose training configs differ, or a tag whose
+    seed numbers repeat, because "mean +/- sample sd across seeds" is a false label for either.
+  * `curve` refuses to put a run on the x axis unless its degrade config varies exactly the
+    plotted parameter (plus keys explicitly pinned with --hold-fixed). A full-preset run and a
+    single-axis run can share an snr_db value and still be measuring different things.
 
 Examples
 --------
@@ -29,6 +41,7 @@ Examples
     python3 src/evaluate.py subgroups --tag baseline --seed 0 --split val --bins quantile
     python3 src/evaluate.py saliency --tag baseline --seed 0 --n 6 --method gradcam
     python3 src/evaluate.py curve --param snr_db
+    python3 src/evaluate.py curve --param snr_db --hold-fixed lowpass_hz=40 --clean-tag baseline
 """
 from __future__ import annotations
 
@@ -120,6 +133,47 @@ def group_by_tag(runs: Sequence[dict[str, Any]]) -> dict[str, list[dict[str, Any
     return tags
 
 
+def run_name(run: dict[str, Any]) -> str:
+    """Filename of the run JSON, for error messages that a human can act on."""
+    return Path(run["_path"]).name if run.get("_path") else f"{run['tag']}_s{run['seed']}"
+
+
+# Arg keys that may legitimately differ between seeds of the same tag. `seed` is the axis being
+# averaged over, `tag` is the group key, `quiet` only changes logging, and `test` only decides
+# whether an extra metrics block was written (resolve_split already guards split comparability).
+# Everything else - --degrade, --arch, --width, --epochs, --lr - changes what was trained.
+CONFIG_KEYS_IGNORED = ("seed", "tag", "quiet", "test")
+
+
+def config_disagreements(runs: Sequence[dict[str, Any]]) -> list[str]:
+    """Arg keys on which these runs disagree, ignoring the ones allowed to differ.
+
+    A tag is only a set of replicates if its runs were trained the same way. Nothing stops two
+    invocations from writing different configs under one --tag, and if that happens the "mean
+    +/- sample sd across seeds" label on the aggregate row becomes a lie: the spread is then
+    partly a config effect. Reported by key so the note names what actually differs.
+    """
+    dicts = [{k: v for k, v in (r.get("args") or {}).items() if k not in CONFIG_KEYS_IGNORED}
+             for r in runs]
+    if not dicts:
+        return []
+    keys: set[str] = set().union(*(set(d) for d in dicts))
+    return sorted(k for k in keys
+                  if len({json.dumps(d.get(k), sort_keys=True) for d in dicts}) > 1)
+
+
+def duplicate_seeds(runs: Sequence[dict[str, Any]]) -> list[int]:
+    """Seed values that appear more than once in a tag.
+
+    Two run JSONs with the same tag and seed are a re-run, not a second sample. Counting them as
+    two seeds inflates n and shrinks the reported sd toward the within-seed noise.
+    """
+    seen: dict[int, int] = {}
+    for r in runs:
+        seen[r["seed"]] = seen.get(r["seed"], 0) + 1
+    return sorted(s for s, c in seen.items() if c > 1)
+
+
 def resolve_split(runs: Sequence[dict[str, Any]], want: str) -> str | None:
     """Pick which split block to report for a tag.
 
@@ -148,11 +202,17 @@ def load_preds(path: Path) -> dict[str, np.ndarray]:
     return {k: np.asarray(z[k]).ravel() for k in ("age_true", "age_pred", "sex_true", "sex_pred")}
 
 
-def tag_abs_errors(tag: str, runs: Sequence[dict[str, Any]], split: str) -> np.ndarray | None:
-    """Per-record |age error|, averaged over the tag's seeds.
+def tag_abs_errors(
+    tag: str, runs: Sequence[dict[str, Any]], split: str
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Per-record |age error| averaged over the tag's seeds, together with its age_true vector.
 
     Returns None unless every seed has a predictions file and they all share the same age_true in
     the same order, because a paired test on mismatched records is not a paired test.
+
+    age_true is returned rather than discarded because the caller has the same problem one level
+    up: pairing errors from two different tags is only valid if both tags scored the same records
+    in the same order, and equal array lengths do not prove that.
     """
     per_seed = []
     ref = None
@@ -166,7 +226,14 @@ def tag_abs_errors(tag: str, runs: Sequence[dict[str, Any]], split: str) -> np.n
         elif ref.shape != d["age_true"].shape or not np.allclose(ref, d["age_true"]):
             return None
         per_seed.append(np.abs(d["age_pred"] - d["age_true"]))
-    return np.mean(per_seed, axis=0) if per_seed else None
+    if not per_seed or ref is None:
+        return None
+    return np.mean(per_seed, axis=0), ref
+
+
+def same_records(ref_a: np.ndarray, ref_b: np.ndarray) -> bool:
+    """Whether two prediction sets cover the same records in the same order."""
+    return ref_a.shape == ref_b.shape and bool(np.allclose(ref_a, ref_b))
 
 
 def paired_bootstrap_diff(
@@ -202,6 +269,20 @@ def cmd_aggregate(args: argparse.Namespace) -> int:
     notes: list[str] = []
 
     for tag, rs in sorted(tags.items()):
+        # Comparability comes before arithmetic. A tag is a set of replicates or it is nothing,
+        # and both checks below describe a directory that cannot be averaged, not a preference.
+        dup = duplicate_seeds(rs)
+        if dup:
+            files = ", ".join(f"`{run_name(r)}`" for r in rs if r["seed"] in dup)
+            notes.append(f"`{tag}`: seed(s) {dup} appear more than once ({files}), so a spread "
+                         f"'across seeds' would count a re-run as a replicate. Skipped.")
+            continue
+        bad = config_disagreements(rs)
+        if bad:
+            notes.append(f"`{tag}`: its {len(rs)} run(s) disagree on {bad}, so they are not "
+                         f"seeds of one experiment and were not averaged. Skipped. Give the "
+                         f"variants different tags.")
+            continue
         split = resolve_split(rs, args.split)
         if split is None:
             notes.append(f"`{tag}`: no `{args.split}` block present on all {len(rs)} seed(s), "
@@ -280,16 +361,20 @@ def cmd_aggregate(args: argparse.Namespace) -> int:
                                      f"not comparable"])
                     continue
                 d = float(np.mean(sa["mae"]) - np.mean(sb["mae"]))
-                # A genuine paired test when both tags have per-record predictions on the same
-                # records. Falls back to the fixed noise floor when they do not.
-                ea = tag_abs_errors(a, sa["runs"], sa["split"])
-                eb = tag_abs_errors(b, sb["runs"], sb["split"])
-                if ea is not None and eb is not None and ea.shape == eb.shape:
-                    _, lo, hi = paired_bootstrap_diff(ea, eb, seed=args.boot_seed)
+                # A genuine paired test when both tags have per-record predictions over the same
+                # records in the same order. Equal lengths are not enough: two tags could each
+                # have 2141 predictions over different record sets, and pairing those record by
+                # index would be arithmetic on unrelated patients.
+                pa = tag_abs_errors(a, sa["runs"], sa["split"])
+                pb = tag_abs_errors(b, sb["runs"], sb["split"])
+                if pa is None or pb is None:
+                    ci, crosses_zero = "n/a (no paired preds)", None
+                elif not same_records(pa[1], pb[1]):
+                    ci, crosses_zero = "n/a (different records)", None
+                else:
+                    _, lo, hi = paired_bootstrap_diff(pa[0], pb[0], seed=args.boot_seed)
                     ci = f"[{lo:+.3f}, {hi:+.3f}]"
                     crosses_zero = lo <= 0.0 <= hi
-                else:
-                    ci, crosses_zero = "n/a (no paired preds)", None
                 if abs(d) < NOISE_FLOOR_YEARS:
                     verdict = (f"WITHIN NOISE: |{d:+.3f}| < {NOISE_FLOOR_YEARS} yrs, "
                                f"do not claim a difference")
@@ -321,7 +406,10 @@ def cmd_aggregate(args: argparse.Namespace) -> int:
     dest.write_text(text + "\n")
     print(f"wrote {dest}")
 
-    # Also shout the warnings on stderr so they are not lost in a long stdout dump.
+    # Also shout the warnings on stderr so they are not lost in a long stdout dump. A dropped tag
+    # matters more than a single-seed tag: something the reader expected to see is not there.
+    for n in notes:
+        print(f"WARNING: {n}", file=sys.stderr)
     for row in rows:
         if row[1].endswith("(n=1)"):
             print(f"WARNING: tag '{row[0]}' has a single seed, no spread can be estimated.",
@@ -587,17 +675,112 @@ def cmd_saliency(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------- curve
-def degrade_param(run: dict[str, Any], key: str) -> float | None:
-    """Pull one degradation parameter out of a run's stored --degrade JSON string."""
+def degrade_config(run: dict[str, Any]) -> dict[str, Any] | None:
+    """Parse a run's stored --degrade JSON string into the full config it describes.
+
+    Returns {} for a run with no degradation at all and None when the string is present but is
+    not a JSON object. Those two are different facts: one is a clean baseline, the other is a run
+    whose conditions are unknown, and collapsing them would let an unreadable run be counted as
+    clean.
+    """
     raw = (run.get("args") or {}).get("degrade", "")
     if not raw:
-        return None
+        return {}
     try:
         cfg = json.loads(raw)
     except json.JSONDecodeError:
         return None
+    return cfg if isinstance(cfg, dict) else None
+
+
+def degrade_param(run: dict[str, Any], key: str) -> float | None:
+    """Pull one degradation parameter out of a run's stored --degrade JSON string.
+
+    A value here says only that the run used this parameter, NOT that it varied only this
+    parameter. Use single_axis_reason before putting the value on an x axis.
+    """
+    cfg = degrade_config(run)
+    if not cfg:
+        return None
     v = cfg.get(key)
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def parse_hold_fixed(items: Sequence[str]) -> dict[str, float]:
+    """Parse --hold-fixed KEY=VALUE pairs into the constants a curve is allowed to carry.
+
+    The value is mandatory. Whitelisting a bare key would re-open exactly the hole this filter
+    exists to close: two runs could then share an x position while differing on the whitelisted
+    key, and be averaged as though they were replicates.
+    """
+    out: dict[str, float] = {}
+    for it in items:
+        key, sep, val = it.partition("=")
+        if not sep:
+            raise ValueError(
+                f"--hold-fixed expects KEY=VALUE, got {it!r}. A bare key would admit a second "
+                f"varying axis, which is the thing this filter prevents."
+            )
+        try:
+            out[key.strip()] = float(val)
+        except ValueError:
+            raise ValueError(f"--hold-fixed {it!r}: {val!r} is not a number") from None
+    return out
+
+
+def single_axis_reason(
+    cfg: dict[str, Any] | None, param: str, hold_fixed: dict[str, float]
+) -> str | None:
+    """Why this degrade config may not sit on a single-axis `param` curve. None means it may.
+
+    A curve of MAE against snr_db is only a curve of MAE against snr_db if every point differs
+    from every other point in snr_db and nothing else. A full sensor preset that happens to
+    contain snr_db=15 is a different experiment from a run that set snr_db=15 alone, and
+    averaging the two produces a point that measures neither.
+    """
+    if cfg is None:
+        return "degrade JSON is malformed, conditions unknown"
+    if not cfg:
+        return "clean run, no degradation applied"
+    if param not in cfg:
+        return f"no '{param}' key (varies {sorted(cfg)})"
+    v = cfg[param]
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return f"'{param}' is {v!r}, not a number"
+    for k, want in sorted(hold_fixed.items()):
+        # Presence is required, not just agreement. degrade_batch treats a missing key as "skip
+        # this stage" (src/degrade.py), so a run without lowpass_hz is not a run holding
+        # lowpass_hz at 40 Hz - it is an unfiltered run, a different condition entirely.
+        if k not in cfg:
+            return f"does not set held-fixed {k} at all, so it is not pinned at {want:g}"
+        if float(cfg[k]) != want:
+            return f"held-fixed {k}={cfg[k]!r}, but --hold-fixed pins it to {want:g}"
+    extra = sorted(set(cfg) - {param} - set(hold_fixed))
+    if extra:
+        return f"also varies {', '.join(extra)}"
+    return None
+
+
+def clean_reference(
+    runs: Sequence[dict[str, Any]], clean_tag: str, pool_all_tags: bool
+) -> tuple[list[dict[str, Any]], str]:
+    """Runs that define the 'no degradation' reference line, plus a description of the choice.
+
+    Pooling every run with an empty --degrade is wrong by default: 'clean' is not an experiment,
+    it is the absence of one, and a results directory accumulates clean runs from every
+    architecture and every abandoned smoke test. Averaging those gives a reference line that no
+    single model ever achieved. The default is therefore one named tag.
+    """
+    cleans = [r for r in runs if degrade_config(r) == {}]
+    if pool_all_tags:
+        tags = sorted({r["tag"] for r in cleans})
+        return cleans, f"pooled across all clean tags {tags} (--clean-pool-all)"
+    sel = [r for r in cleans if r["tag"] == clean_tag]
+    if not sel:
+        others = sorted({r["tag"] for r in cleans})
+        return [], (f"no clean run with tag '{clean_tag}'; clean tags present: "
+                    f"{others or 'none'}. No reference line drawn")
+    return sel, f"tag '{clean_tag}' only"
 
 
 def cmd_curve(args: argparse.Namespace) -> int:
@@ -605,50 +788,103 @@ def cmd_curve(args: argparse.Namespace) -> int:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    runs = load_runs()
-    if not runs:
+    all_runs = load_runs()
+    if not all_runs:
         print(f"No run JSONs found in {RESULTS}.")
         return 1
-    if args.tags:
-        runs = [r for r in runs if r["tag"] in set(args.tags)]
+    try:
+        hold_fixed = parse_hold_fixed(args.hold_fixed)
+    except ValueError as e:
+        print(f"error: {e}")
+        return 2
 
+    explicit_tags = set(args.tags)
+    # --tags is an override of the single-axis rule, not just a filter: naming the runs is the
+    # user asserting that they are comparable. Runs outside the named tags are still reported as
+    # excluded, so the override cannot hide anything either.
     by_x: dict[float, list[dict[str, Any]]] = {}
-    clean: list[dict[str, Any]] = []
-    for r in runs:
+    excluded: list[list[str]] = []
+    overridden: list[list[str]] = []
+    clean_seen: list[dict[str, Any]] = []
+    for r in all_runs:
+        cfg = degrade_config(r)
+        keys = ",".join(sorted(cfg)) if cfg else ("(clean)" if cfg == {} else "(unparseable)")
+        if cfg == {}:
+            # A clean run is not a curve point by construction, not by filtering. It is counted
+            # separately so the interesting exclusions are not buried under a dozen of these.
+            clean_seen.append(r)
+            continue
+        if explicit_tags and r["tag"] not in explicit_tags:
+            excluded.append([run_name(r), r["tag"], keys, "not named in --tags"])
+            continue
+        reason = single_axis_reason(cfg, args.param, hold_fixed)
         v = degrade_param(r, args.param)
         if v is None:
-            if not (r.get("args") or {}).get("degrade", ""):
-                clean.append(r)
+            # No numeric value for this parameter means there is no x to place it at, whatever
+            # the user asserted with --tags.
+            excluded.append([run_name(r), r["tag"], keys, reason or f"no numeric '{args.param}'"])
             continue
+        if reason is not None:
+            if not explicit_tags:
+                excluded.append([run_name(r), r["tag"], keys, reason])
+                continue
+            overridden.append([run_name(r), r["tag"], keys, reason])
         by_x.setdefault(v, []).append(r)
 
+    def print_exclusions() -> None:
+        """Always print what was dropped and why. A silently filtered curve looks exactly like a
+        genuinely clean one, which is how the mixed-axis points survived being looked at."""
+        if excluded:
+            print(f"\n## Degraded runs excluded from the '{args.param}' curve "
+                  f"({len(excluded)} of {len(excluded) + sum(len(v) for v in by_x.values())})\n")
+            print(md_table(["run", "tag", "degrade keys", "why excluded"], excluded))
+            print(f"\nA run is admitted only when its degrade config varies '{args.param}' and "
+                  f"nothing else. Pin the extra keys with --hold-fixed KEY=VALUE if they really "
+                  f"are constants of the experiment, or name the tags in --tags to override.")
+        else:
+            print(f"\nNo degraded run was excluded from the '{args.param}' curve.")
+        if clean_seen:
+            tags = sorted({r["tag"] for r in clean_seen})
+            print(f"\n{len(clean_seen)} clean run(s) carry no degradation and so have no "
+                  f"'{args.param}' value to be plotted at; tags {tags}. Only the "
+                  f"--clean-tag subset becomes the reference line.")
+        if overridden:
+            print(f"\n## Admitted by explicit --tags despite not being single-axis "
+                  f"({len(overridden)})\n")
+            print(md_table(["run", "tag", "degrade keys", "caveat"], overridden))
+            print("\nThese points mix axes. The x label names one parameter but the runs differ "
+                  "on more than one, so the curve shape is not attributable to the x axis alone.")
+
     if not by_x:
-        print(f"No runs carry the degradation parameter '{args.param}'.")
-        print("Degradation configs seen across the run JSONs:")
-        for s in sorted({(r.get("args") or {}).get("degrade", "") or "(none)" for r in runs}):
+        print(f"No runs vary the degradation parameter '{args.param}' on its own.")
+        print_exclusions()
+        print("\nDegradation configs seen across the run JSONs:")
+        for s in sorted({(r.get("args") or {}).get("degrade", "") or "(none)" for r in all_runs}):
             print(f"  {s}")
-        print("\nPhase 3 has not produced degraded runs yet, so there is no curve to plot.")
-        print("Train some first, for example:")
+        print("\nTrain single-axis runs first, for example:")
         print("  python3 src/train_baseline.py --seed 0 --tag snr20 --degrade '{\"snr_db\":20}'")
         print("No figure was written. Drawing a curve from clean runs alone would be fabrication.")
         return 0
 
-    xs, means, sds, ns = [], [], [], []
+    xs, means, sds, ns, pt_tags = [], [], [], [], []
     for x in sorted(by_x):
         rs = by_x[x]
         split = resolve_split(rs, args.split)
         if split is None:
-            print(f"  skipping {args.param}={x}: seeds disagree on which split is available",
-                  file=sys.stderr)
+            for r in rs:
+                excluded.append([run_name(r), r["tag"], f"{args.param}={x:g}",
+                                 "seeds at this x disagree on which split is available"])
             continue
         m, s = mean_sd([r[split]["age_mae"] for r in rs])
         xs.append(x)
         means.append(m)
         sds.append(s if s is not None else np.nan)
         ns.append(len(rs))
+        pt_tags.append(",".join(sorted({r["tag"] for r in rs})))
 
     if not xs:
         print("No degradation level had a usable metrics block.")
+        print_exclusions()
         return 1
 
     xs_a, means_a, sds_a = np.asarray(xs), np.asarray(means), np.asarray(sds)
@@ -671,21 +907,32 @@ def cmd_curve(args: argparse.Namespace) -> int:
                         ha="center", fontsize=7, color="#c0392b")
 
     # The clean baseline has no value for this parameter (no added noise is not an SNR), so it is
-    # drawn as a reference line rather than placed at an invented x coordinate.
+    # drawn as a reference line rather than placed at an invented x coordinate. It is built from
+    # one named tag: see clean_reference for why pooling every empty-degrade run is wrong. The
+    # selection deliberately looks at all runs, not the --tags subset, because --tags chooses
+    # which degraded points to plot and says nothing about the reference.
+    clean, clean_why = clean_reference(all_runs, args.clean_tag, args.clean_pool_all)
+    clean_line = f"no clean reference: {clean_why}"
     if clean:
         split = resolve_split(clean, args.split)
-        if split is not None:
+        if split is None:
+            clean_line = (f"no clean reference: the {len(clean)} run(s) from {clean_why} disagree "
+                          f"on which split is available")
+        else:
             cm, cs = mean_sd([r[split]["age_mae"] for r in clean])
-            ax.axhline(cm, ls="--", lw=1.2, color="#2e7d32",
-                       label=f"clean baseline {cm:.2f} yrs (n={len(clean)})")
+            spread = "" if cs is None else f" +/- {cs:.2f}"
+            label = f"clean baseline, {clean_why}: {cm:.2f}{spread} yrs (n={len(clean)})"
+            ax.axhline(cm, ls="--", lw=1.2, color="#2e7d32", label=label)
             if cs is not None:
                 ax.axhspan(cm - cs, cm + cs, color="#2e7d32", alpha=0.10)
+            clean_line = (f"clean reference: {label} on the {split} fold, from "
+                          f"{', '.join(run_name(r) for r in clean)}")
 
     if args.floor is not None:
         ax.axhline(args.floor, ls=":", lw=1.2, color="#777777",
                    label=f"predict-train-mean floor {args.floor:.2f} yrs")
 
-    split_names = sorted({resolve_split(by_x[x], args.split) or "?" for x in by_x})
+    split_names = sorted({resolve_split(by_x[x], args.split) or "?" for x in xs})
     ax.set_xlabel(args.param)
     ax.set_ylabel("age MAE (years)")
     ax.set_title(f"Age MAE versus {args.param} ({'/'.join(split_names)} fold)")
@@ -702,10 +949,20 @@ def cmd_curve(args: argparse.Namespace) -> int:
     fig.savefig(dest, dpi=DPI)
     plt.close(fig)
 
-    print(md_table([args.param, "seeds", "age MAE (yrs)"],
+    pinned = ", ".join(f"{k}={v:g}" for k, v in sorted(hold_fixed.items())) or "none"
+    print(f"# Age MAE versus {args.param}\n")
+    print(f"Admission rule: degrade config varies '{args.param}' and nothing else. "
+          f"Held fixed: {pinned}. "
+          f"{'Single-axis rule overridden by --tags.' if explicit_tags else ''}".rstrip())
+    print()
+    # The contributing tags are a column, not a footnote: a point whose tags do not match its
+    # neighbours' is the visible symptom of the mixing bug this filter exists to prevent.
+    print(md_table([args.param, "seeds", "age MAE (yrs)", "tags"],
                    [[f"{x:g}", str(n) + (" (n=1)" if n == 1 else ""),
-                     f"{m:.2f}" if np.isnan(s) else f"{m:.2f} +/- {s:.2f}"]
-                    for x, m, s, n in zip(xs, means, sds, ns)]))
+                     f"{m:.2f}" if np.isnan(s) else f"{m:.2f} +/- {s:.2f}", t]
+                    for x, m, s, n, t in zip(xs, means, sds, ns, pt_tags)]))
+    print(f"\n{clean_line}")
+    print_exclusions()
     print(f"\nwrote {dest}")
     return 0
 
@@ -744,10 +1001,22 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--outfile", default="saliency.png")
     g.set_defaults(fn=cmd_saliency)
 
-    c = sub.add_parser("curve", help="age MAE versus a degradation parameter")
+    c = sub.add_parser("curve", help="age MAE versus ONE degradation parameter")
     c.add_argument("--param", default="snr_db",
                    help="key inside the stored --degrade JSON, e.g. snr_db, lowpass_hz, bits")
-    c.add_argument("--tags", nargs="*", default=[], help="restrict to these tags")
+    c.add_argument("--hold-fixed", nargs="*", default=[], metavar="KEY=VALUE",
+                   help="degrade keys allowed alongside --param, pinned to a stated constant "
+                        "(e.g. lowpass_hz=40). A bare key is rejected: it would let a second "
+                        "axis vary unnoticed")
+    c.add_argument("--tags", nargs="*", default=[],
+                   help="restrict to these tags AND override the single-axis rule for them; "
+                        "any admitted run that is not single-axis is listed with its caveat")
+    c.add_argument("--clean-tag", default="baseline",
+                   help="tag supplying the clean reference line (default baseline). Only runs "
+                        "of this tag with an empty --degrade are used")
+    c.add_argument("--clean-pool-all", action="store_true",
+                   help="opt in to the old behaviour: pool EVERY run with an empty --degrade, "
+                        "across architectures and smoke tests, into one reference line")
     c.add_argument("--split", default="auto", choices=["auto", "val", "test"])
     c.add_argument("--floor", type=float, default=None,
                    help="optional horizontal reference, e.g. 14.23 for the predict-mean baseline")

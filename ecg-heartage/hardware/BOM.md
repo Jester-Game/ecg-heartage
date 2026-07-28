@@ -11,9 +11,15 @@ constantly (the Raspberry Pi 5 line took a large increase in February 2026 becau
 the compute section). Anything I could not open and read myself is marked, and everything I could
 not confirm at all is listed at the bottom under "What I could not verify".
 
-Target device: battery powered handheld. Two stainless thumb pads (or two gel electrodes on the
-forearms), ~10 s of single-lead ECG at 100 Hz, on-device CNN, small display showing predicted heart
-age and P(female).
+Target device: battery powered handheld. Two stainless thumb pads for RA and LA plus a third
+driven RL contact (or three gel electrodes), ~10 s of single-lead ECG at 100 Hz, on-device CNN,
+small display showing predicted heart age and P(female).
+
+**Why three and not two:** the AD8232's leads-off detection comes in two modes and the choice
+dictates the electrode count. An unmodified SparkFun SEN-12650 is strapped for the dc mode, which
+the datasheet says "is used in three-electrode configurations only." A pure two-pad build is
+possible but it is a board rework, not a wiring choice. Section 2 has the detail; this is the one
+decision in this document that changes the mechanical design, so it is stated up front.
 
 ---
 
@@ -73,6 +79,48 @@ Honest differences, not marketing:
 - SparkFun's board has proper labelled test points and a heartbeat LED, which makes bring-up much
   faster.
 - Neither board is a medical device and neither is calibrated.
+
+### Leads-off detection decides how many electrodes you need
+
+This is the single most consequential fact in this file, because it sets the electrode count and
+therefore the enclosure. From the AD8232 datasheet (Analog Devices, Rev. A, pages 18 and 19):
+
+- **DC leads-off mode** "is used in three-electrode configurations only." It checks each input
+  separately, so it reports *which* electrode fell off, by raising `LOD+` for `+IN` (LA) or
+  `LOD-` for `-IN` (RA). It needs the third, driven electrode, because that is the only thing
+  keeping the subject inside the in-amp's common-mode range. Selected by tying the `AC/DC` pin to
+  ground.
+- **AC leads-off mode** is the two-electrode mode: "useful when using two electrodes only (it
+  does not require the use of a driven electrode)." It pushes a 100 kHz current through a
+  conduction path between the inputs (two 10 MOhm resistors returned to `REFOUT` or `RLD`) and
+  watches the loop impedance. It "is able to determine only that an electrode has lost its
+  connection, not which one. During such an event, the LOD+ pin goes high. In this mode, the
+  LOD- pin is not used and remains in a logic low state." Selected by tying `AC/DC` to +VS.
+
+**The SparkFun SEN-12650 ships hardwired to dc mode, so an unmodified board is a three-electrode
+board.** Verified by parsing SparkFun's own Eagle schematic
+(`Hardware/AD8232_Heart_Rate_Monitor.sch` in their GitHub repo): `R19` is a populated 0 ohm tying
+the `AC/!DC` pin to `GND`, and `R20`, the 0 ohm that would tie the same pin to `3.3V`, is marked
+DNP. The same netlist shows the two 10 MOhm input bias resistors (`R1`, `R2`) returned to `+VS`
+through a populated `R17`, which is the dc-mode pull-up arrangement of datasheet Figure 50 rather
+than the ac-mode bias path.
+
+So pick one of two topologies, and say which one you built in every write-up:
+
+| | **A: three electrodes, dc leads-off** | **B: two electrodes, ac leads-off** |
+|---|---|---|
+| Electrodes | RA and LA thumb pads plus a driven RL contact | RA and LA thumb pads only |
+| Board work | none, this is how SEN-12650 ships | rework: move the `AC/DC` strap from `R19` to `R20`, and re-terminate the 10 MOhm bias pair off `+VS` onto `REFOUT` or `RLD` |
+| Leads-off tells you | which electrode came off | that one came off, not which |
+| Common-mode rejection | RLD actively drives the body; better mains rejection | no driven electrode; expect worse |
+| Firmware | `LEADS_OFF_MODE = LEADS_OFF_DC` (the default) | `LEADS_OFF_MODE = LEADS_OFF_AC` |
+
+**Every build tier in section 9 is topology A.** It is the one that needs no rework, it has the
+better common-mode rejection, and its leads-off signal is more informative, which matters a lot
+during bring-up. Topology B is what you would do if the two-pad form factor is the point of the
+exercise; budget a 0603 rework and accept the weaker diagnostics. What you must not do is wire
+two electrodes to an unmodified board: dc leads-off has no defined behaviour without the driven
+electrode, and the failure looks like a plausible trace rather than an error.
 
 **Bandwidth. Read this before you blame the model.** The AD8232 "cardiac monitor configuration"
 implemented on these boards is a two-pole 0.5 Hz high-pass followed by a two-pole 40 Hz low-pass,
@@ -141,7 +189,10 @@ What the literature says, honestly:
 - Stainless has a good stationary SNR among dry materials (better than conductive fabric or
   polymer), but it is still meaningfully worse than gel, and it is far more motion sensitive.
 
-Concrete sourcing. The easy DIY equivalent is a stainless fender washer bolted through the
+Concrete sourcing. Topology A needs **three** of these, not two: RA, LA and the driven RL
+contact. The RL pad does not have to be as large or as carefully placed as the two measurement
+pads, because it carries the drive rather than the measurement, but it does need real skin
+contact. The easy DIY equivalent for all three is a stainless fender washer bolted through the
 enclosure, which gives you a flat 25 to 32 mm disc, a solder point on the back, and mechanical
 mounting for free:
 
@@ -159,11 +210,13 @@ soldered wire on a solder lug under the inside nut. Do not solder directly to a 
 washer without flux for stainless; it is a heat sink and ordinary rosin flux will not wet it.
 Mechanical clamping with a lug is more reliable and reversible.
 
-Which electrode goes where: right thumb pad is RA, left thumb pad is LA, and lead I is LA minus RA.
-The AD8232 in 2-electrode mode drives the reference through the RLD amplifier internally. In
-3-electrode mode you get a real driven-right-leg electrode and noticeably better common-mode
-rejection. If you want the best possible dry-electrode result, add a third pad that the palm rests
-on and wire it to RL.
+Which electrode goes where: right thumb pad is RA (`-IN`), left thumb pad is LA (`+IN`), and lead
+I is LA minus RA. The third pad is RL, and in topology A it is not an upgrade, it is required:
+the driven-right-leg amplifier needs a body electrode to push common-mode interference into, and
+dc leads-off detection is only defined when it has one. Put it where a hand naturally rests
+anyway, such as under the palm or along the side of the case where the fingers wrap. In topology
+B there is no RL pad at all and the bias returns through the two 10 MOhm resistors instead, which
+is why its common-mode rejection is worse.
 
 ---
 
@@ -204,7 +257,10 @@ a charger; poor for a pocket device.
 **Raspberry Pi 5.** Do not use it for this. It wants a 5 V / 5 A USB-PD supply (it negotiates 5 A and
 falls back to 3 A), which is not something you run off one LiPo cell without a UPS HAT. And the price
 moved the wrong way: as of 2026-02-02 the line is $45 (1 GB), $65 (2 GB), $85 (4 GB), $125 (8 GB),
-$205 (16 GB), up from the earlier $50 for the 2 GB, because of DRAM pricing. Raspberry Pi has said
+$205 (16 GB). The cited Notebookcheck piece gives the immediately preceding prices, effective
+2025-12-01, as $45 / $55 / $70 / $95 / $145, so the 2 GB went $55 to $65, a second increase on
+top of an earlier one, both driven by DRAM pricing. ($50 was the 2024 launch price of the 2 GB
+board, two increases ago, and is not the right comparison.) Raspberry Pi has said
 the older LPDDR2 boards such as the Zero are not expected to see the same increase. A Pi 5 is a fine
 development host for training and dataset work; it is the wrong thing to strap to a battery.
 
@@ -333,7 +389,7 @@ them), never charge unattended, and do not put a LiPo in a sealed print without 
 | Through-hole resistors, e.g. Adafruit 2780 220 ohm 25 pack | $0.75 | LED series resistors, pull-ups. Any assortment works. |
 | 0.1 uF ceramic bypass caps, 10 uF electrolytic bulk cap | price not verified | One 0.1 uF at every IC supply pin, 10 uF near the AFE. Non-optional on an analog board. |
 | M3 screws and heat-set inserts for the enclosure | price not verified | Standard hobby hardware |
-| 1/4-20 or M6 stainless screw, nut, and solder lug per thumb pad | price not verified | Mounts and connects the fender-washer electrodes |
+| 1/4-20 or M6 stainless screw, nut, and solder lug per electrode pad (three of them: RA, LA, RL) | price not verified | Mounts and connects the fender-washer electrodes |
 | MH Build Series PLA, 1.75 mm, 1 kg, white, MatterHackers SKU M-EED-KTKU | $22.99 | Enclosure. Cheap, stiff enough, prints without a heated chamber. |
 | Prusament PLA, 1 kg, Prusa | $29.99 | Tighter diameter tolerance if you want the nicer finish |
 
@@ -356,6 +412,11 @@ Wiring notes that matter for signal quality:
 
 Every line below is a price I read on a vendor page myself, except where flagged. Subtotals are
 component costs only: no tax, no shipping, no 3D print time, no tools, and no consumable resupply.
+
+**All three tiers are topology A: three electrodes, dc leads-off, no board rework.** That is why
+the gel-pad line item is a 3-connector cable and a pack of pads, and why the dry-electrode line
+item is three washers out of a 20 pack. If you want the two-pad topology B instead, the parts
+list does not change, only the rework and the firmware `LEADS_OFF_MODE` do.
 
 ### MINIMUM: cheapest thing that works
 
@@ -381,6 +442,8 @@ a few dollars instead of $17.50 and would drop this to roughly $60, but I could 
 
 ### RECOMMENDED: the build I would actually make
 
+Three electrodes, dc leads-off, SparkFun board used exactly as shipped.
+
 | Item | Part | Supplier | Price | Qty |
 | --- | --- | --- | --- | --- |
 | ECG front end | Single Lead Heart Rate Monitor AD8232 | SparkFun SEN-12650 | $24.41 | 1 |
@@ -395,14 +458,17 @@ a few dollars instead of $17.50 and would drop this to roughly $60, but I could 
 | Button | tactile switches, 10 pack | Adafruit 1119 | $2.50 | 1 |
 | Power switch | SPDT slide switch | Adafruit 805 | $0.95 | 1 |
 | Battery pigtail | JST-PH 2-pin cable | Adafruit 261 | $0.75 | 1 |
-| Dry electrodes | 1/4 in x 1-1/4 in stainless fender washer, 20 pk | Home Depot 807792 | $5.97 (unconfirmed) | 1 |
+| Dry electrodes | 1/4 in x 1-1/4 in stainless fender washer, 20 pk (3 used: RA, LA, RL) | Home Depot 807792 | $5.97 (unconfirmed) | 1 |
 | Enclosure | MH Build Series PLA 1 kg white | MatterHackers | $22.99 | 1 |
 
 **RECOMMENDED subtotal: $156.07** (of which $5.97 is an unconfirmed price)
 
-This gives you both electrode modes on one device, so you can run the paired gel-versus-dry
-comparison that the study needs, a linear external ADC so nonlinearity is not a confound, on-board
-charging, and a display good enough to show the waveform.
+This gives you both *electrode materials* on one device, gel and dry, so you can run the paired
+gel-versus-dry comparison that the study needs. Note that "both" refers to the electrode
+material, not the leads-off topology: the same three connections (RA, LA, RL) carry either the
+snap leads or the washers, and the board stays in dc mode throughout. It also gives you a linear
+external ADC so nonlinearity is not a confound, on-board charging, and a display good enough to
+show the waveform.
 
 ### NICE: reference rig plus handheld
 
@@ -425,7 +491,7 @@ Adds a Pi Zero 2 W as an unquantized-inference reference and a larger cell.
 | Button | tactile switches, 10 pack | Adafruit 1119 | $2.50 | 1 |
 | Power switch | SPDT slide switch | Adafruit 805 | $0.95 | 1 |
 | Battery pigtail | JST-PH 2-pin cable | Adafruit 261 | $0.75 | 1 |
-| Dry electrodes | stainless fender washers, 20 pk | Home Depot 807792 | $5.97 (unconfirmed) | 1 |
+| Dry electrodes | stainless fender washers, 20 pk (3 used: RA, LA, RL) | Home Depot 807792 | $5.97 (unconfirmed) | 1 |
 | Enclosure | Prusament PLA 1 kg | Prusa | $29.99 | 1 |
 
 **NICE subtotal: $225.22** (of which $5.97 is an unconfirmed price)
@@ -511,9 +577,19 @@ Listed so nobody mistakes a gap for a fact.
   published 54 ms person-detection figure and this model's 14 M MACs. That is an estimate. Measure it.
 - **SparkFun's exact schematic values.** The 0.5 Hz high-pass / 40 Hz low-pass / gain 1100 cardiac
   monitor configuration is from the AD8232 datasheet application section and an Analog Devices
-  EngineerZone thread discussing the SparkFun board specifically. I could not parse the datasheet PDF
-  directly (binary) or read the filter values off SparkFun's own hookup guide, which does not list
-  them. Verify against the published schematic before you rely on the exact corner frequencies.
+  EngineerZone thread discussing the SparkFun board specifically. The component values and the
+  `R19` / `R20` / `R17` strapping are now read directly out of SparkFun's Eagle schematic (see
+  sources), but the corner frequencies themselves are still inferred from matching those values to
+  the datasheet's Figure 66, not measured on a board.
+- **Whether a topology B rework actually works.** The datasheet states the mode selection and the
+  SparkFun netlist states which straps are fitted, so *what to change* is verified. Nobody here
+  has done it: lifting `R19`, fitting `R20`, re-terminating the 10 MOhm bias pair on `REFOUT` or
+  `RLD`, and confirming `LO+` still toggles is untested. The `REFOUT` node is also not brought out
+  to a header, so that half of the rework is a solder-to-a-pad job.
+- **The leads-off strapping of the generic clone boards.** No seller publishes a schematic for
+  them. They are copies of the same reference design and are widely assumed to be dc-strapped like
+  the SparkFun board, but "widely assumed" is not verified, and it is worth checking continuity
+  from the `AC/DC` pin to ground before you plan a topology around it.
 - **Prices for 0.1 uF and 10 uF capacitors, M3 hardware, heat-set inserts, and the electrode mounting
   screws and lugs.** Standard low-cost parts, but I did not price a specific listing, so they carry
   no number.
@@ -532,7 +608,8 @@ Front end and electrodes:
 - [ProtoSupplies AD8232 Heart Rate Monitor Module with Electrodes](https://protosupplies.com/product/ad8232-heart-rate-monitor-module-with-electrodes/)
 - [SparkFun AD8232 Hookup Guide](https://learn.sparkfun.com/tutorials/ad8232-heart-rate-monitor-hookup-guide/all)
 - [Analog Devices EngineerZone: questions about the SparkFun AD8232 (gain and filter configuration)](https://ez.analog.com/amplifiers/instrumentation-amplifiers/f/q-a/103051/some-questions-about-sparkfun-ad8232)
-- [AD8232 datasheet, Analog Devices](https://www.analog.com/media/en/technical-documentation/data-sheets/ad8232.pdf)
+- [AD8232 datasheet, Analog Devices](https://www.analog.com/media/en/technical-documentation/data-sheets/ad8232.pdf) (leads-off modes: Rev. A p.18-19; pin function table for `LOD+` / `LOD-` / `AC/DC`: Rev. A p.6)
+- [SparkFun AD8232_Heart_Rate_Monitor Eagle schematic](https://github.com/sparkfun/AD8232_Heart_Rate_Monitor/blob/master/Hardware/AD8232_Heart_Rate_Monitor.sch) (source of the `R19` = 0 ohm to GND / `R20` = DNP / `R17` = 0 ohm to +VS strapping)
 - [AD8233 product page, Analog Devices](https://www.analog.com/en/products/ad8233.html)
 - [AD8233 datasheet, Analog Devices](https://www.analog.com/media/en/technical-documentation/data-sheets/ad8233.pdf)
 - [EVAL-AD8233 evaluation board](https://www.analog.com/en/resources/evaluation-hardware-and-software/evaluation-boards-kits/eval-ad8233.html)

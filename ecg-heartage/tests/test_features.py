@@ -9,6 +9,7 @@ of a synthetic strip with beats placed at known positions.
 from __future__ import annotations
 
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +17,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from features import FEATURE_NAMES, _extract_raw, extract_features  # noqa: E402
+from features import (  # noqa: E402
+    FEATURE_NAMES,
+    MAX_DISCARD_FRAC,
+    _extract_raw,
+    bootstrap_ci,
+    extract_features,
+)
 
 FS = 100
 LEN = 1000
@@ -144,6 +151,143 @@ def test_band_power_tracks_a_known_tone():
     F, names = extract_features(np.stack([low, high]), fs=FS)
     assert F[0, names.index("relpow_0_5hz")] > 0.9
     assert F[1, names.index("relpow_15_40hz")] > 0.9
+
+
+def test_relative_band_powers_are_actually_relative():
+    """The three fractions are shares of one total, so they cannot sum past 1.
+
+    Regression test. The 0-5 Hz mask used to start at freqs >= 0 while the denominator started
+    at freqs > 0, so the DC bin was counted in the numerator only and the "fractions" were free
+    to exceed 1 without anything noticing.
+    """
+    rng = np.random.default_rng(7)
+    t = np.arange(LEN) / FS
+    band = [FEATURE_NAMES.index(n) for n in ("relpow_0_5hz", "relpow_5_15hz", "relpow_15_40hz")]
+    X = np.stack([
+        np.sin(2 * np.pi * 2.0 * t),                       # inside the lowest band
+        np.sin(2 * np.pi * 25.0 * t),                       # inside the highest band
+        np.sin(2 * np.pi * 2.0 * t) + 10.0,                 # same tone, large DC offset
+        rng.normal(0, 1, LEN),                              # broadband
+        rng.normal(3.0, 0.5, LEN),                          # broadband, offset
+        synthetic_ecg(60.0).astype(np.float64) + 2.0,       # beat train, offset
+    ]).astype(np.float32)
+    raw = _extract_raw(X, fs=FS)
+    shares = raw[:, band]
+    assert np.isfinite(shares).all()
+    assert (shares >= 0.0).all(), f"a power share went negative: {shares}"
+    assert (shares.sum(axis=1) <= 1.0 + 1e-6).all(), \
+        f"relative band powers must sum to at most 1, got {shares.sum(axis=1)}"
+
+
+@pytest.mark.parametrize("dc", [0.0, 1.0, 10.0, -25.0])
+def test_band_powers_invariant_to_dc_offset(dc: float):
+    """Adding a constant to a record must not change its relative band powers.
+
+    A DC offset is not oscillation at any frequency, so it belongs to no band. The module
+    docstring promises these features stay usable on un-normalised signals, and
+    degrade_batch(renormalize=False) produces exactly those, so this cannot rely on the npz
+    being z-scored. Before the fix a unit 2 Hz sine read 1.00 at dc=0, 5.00 at dc=1 and 401 at
+    dc=10.
+    """
+    t = np.arange(LEN) / FS
+    base = np.sin(2 * np.pi * 2.0 * t)
+    band = [FEATURE_NAMES.index(n) for n in ("relpow_0_5hz", "relpow_5_15hz", "relpow_15_40hz")]
+    ref = _extract_raw(base.astype(np.float32)[None, :], fs=FS)[0, band]
+    got = _extract_raw((base + dc).astype(np.float32)[None, :], fs=FS)[0, band]
+    np.testing.assert_allclose(got, ref, rtol=1e-6, atol=1e-9)
+    assert ref[0] > 0.9, f"a 2 Hz tone should sit in the 0-5 Hz band, got {ref[0]:.3f}"
+    assert got.sum() <= 1.0 + 1e-6
+
+
+def _flaky_metric(n_failures: int):
+    """A metric that raises ValueError on its first `n_failures` calls, then returns 1.0.
+
+    Deterministic by call count rather than by resample content, so the discard total asserted
+    below is exact instead of probabilistic.
+    """
+    state = {"calls": 0}
+
+    def metric(*arrays) -> float:
+        state["calls"] += 1
+        if state["calls"] <= n_failures:
+            raise ValueError("only one class present in y_true")
+        return 1.0
+
+    return metric
+
+
+def test_bootstrap_ci_reports_discard_count():
+    """Regression test: discards used to vanish, so a CI could rest on a handful of resamples."""
+    y = np.arange(50.0)
+    with pytest.warns(RuntimeWarning):
+        ci = bootstrap_ci(_flaky_metric(200), y, y, n_boot=1000, seed=0)
+    assert ci.n_discarded == 200
+    assert ci.n_used == 800
+    assert ci.n_used + ci.n_discarded == 1000
+
+
+def test_bootstrap_ci_warns_when_many_resamples_discarded():
+    y = np.arange(50.0)
+    n_bad = int(MAX_DISCARD_FRAC * 1000) + 50
+    with pytest.warns(RuntimeWarning, match=r"discarded \d+/1000 resamples"):
+        ci = bootstrap_ci(_flaky_metric(n_bad), y, y, n_boot=1000, seed=0)
+    assert ci.n_discarded == n_bad
+
+
+def test_bootstrap_ci_silent_when_nothing_is_discarded():
+    """A healthy bootstrap must stay quiet, or the warning becomes noise people filter out."""
+    y = np.arange(50.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        ci = bootstrap_ci(_flaky_metric(0), y, y, n_boot=200, seed=0)
+    assert ci.n_discarded == 0
+    assert ci.n_used == 200
+
+
+def test_bootstrap_ci_raises_when_every_resample_fails():
+    """A metric that never succeeds is a bug; it must not come back as a NaN interval."""
+    y = np.arange(50.0)
+    with pytest.raises(ValueError, match="all 200 resamples were discarded"):
+        bootstrap_ci(_flaky_metric(200), y, y, n_boot=200, seed=0)
+
+
+def test_bootstrap_ci_counts_non_finite_metric_values():
+    """Returning NaN is the same silent failure as raising, so it is counted the same way."""
+    y = np.arange(50.0)
+    state = {"calls": 0}
+
+    def metric(*arrays) -> float:
+        state["calls"] += 1
+        return np.nan if state["calls"] <= 300 else 2.0
+
+    with pytest.warns(RuntimeWarning):
+        ci = bootstrap_ci(metric, y, y, n_boot=1000, seed=0)
+    assert ci.n_discarded == 300
+    assert ci.lo == pytest.approx(2.0)
+
+
+def test_bootstrap_ci_endpoints_stay_indexable():
+    """lo/hi keep positions 0 and 1 so existing index-based callers are not broken."""
+    rng = np.random.default_rng(1)
+    y = rng.normal(60.0, 10.0, 200)
+    p = y + rng.normal(0, 3.0, 200)
+    ci = bootstrap_ci(lambda a, b: float(np.mean(np.abs(a - b))), y, p, n_boot=200, seed=0)
+    assert ci[0] == ci.lo and ci[1] == ci.hi
+    assert ci.lo < ci.hi
+    assert ci.n_discarded == 0
+
+
+def test_bootstrap_ci_survives_realistic_single_class_resamples():
+    """The case the original except clause was written for still works, now with a count."""
+    from sklearn.metrics import roc_auc_score
+
+    y = np.zeros(20)
+    y[0] = 1.0  # ~36% of resamples of size 20 miss the only positive
+    scores = np.linspace(0.0, 1.0, 20)
+    with pytest.warns(RuntimeWarning):
+        ci = bootstrap_ci(roc_auc_score, y, scores, n_boot=1000, seed=0)
+    assert 0 < ci.n_discarded < 1000
+    assert 0.0 <= ci.lo <= ci.hi <= 1.0
 
 
 def test_rejects_wrong_rank():

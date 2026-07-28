@@ -32,6 +32,15 @@
  * unusable while WiFi is active. An AVR Uno will not work unmodified: it has 2 KB of SRAM and
  * this sketch needs about 14 KB of buffers.
  *
+ * ELECTRODE TOPOLOGY
+ * The default build is THREE electrodes (RA, LA and a driven RL reference) with the AD8232 in
+ * dc leads-off mode, which is how the SparkFun SEN-12650 ships. That is not a preference: dc
+ * leads-off "is used in three-electrode configurations only" (AD8232 Rev. A, p.18), and the
+ * two-electrode mode is ac leads-off, in which LOD- "is not used and remains in a logic low
+ * state" (p.19). Set LEADS_OFF_MODE below to match how your board is actually strapped, because
+ * a sketch that polls LO- on an ac-mode board will wait forever for a signal that cannot arrive.
+ * See ../README.md for the two supported topologies and what each one costs you.
+ *
  * SAFETY
  * Battery power only. Never connect electrodes to a body while the board is attached to a
  * mains-powered USB port. This is rule 2 in the project README and it is not negotiable.
@@ -47,9 +56,42 @@
  * variants (S2, S3, C3) renumber their ADC channels.
  */
 static const int PIN_ECG  = 34;  // AD8232 OUTPUT -> ADC1_CH6
-static const int PIN_LO_P = 32;  // AD8232 LO+  (HIGH = the LA electrode is off the skin)
-static const int PIN_LO_M = 33;  // AD8232 LO-  (HIGH = the RA electrode is off the skin)
+static const int PIN_LO_P = 32;  // AD8232 LO+  (meaning depends on LEADS_OFF_MODE, see below)
+static const int PIN_LO_M = 33;  // AD8232 LO-  (dc mode only; always LOW in ac mode)
 static const int PIN_SDN  = 25;  // AD8232 SDN  (active LOW shutdown). Optional; see setup().
+
+/* ------------------------------------------------------------------ leads-off mode
+ * Which mode the BOARD is strapped for, not which one you would like. The AD8232's AC/DC pin
+ * selects it: tied to GND is dc mode, tied to the positive rail is ac mode (Rev. A, p.18-19).
+ * On the SparkFun SEN-12650 that strap is R19 (0 ohm to GND, populated) versus R20 (DNP, to
+ * 3.3 V), so an unmodified SparkFun board is dc mode and therefore three-electrode.
+ *
+ * LEADS_OFF_DC: three electrodes (RA, LA, RL). LO+ high means the +IN/LA electrode is off,
+ *               LO- high means the -IN/RA electrode is off, so the firmware can name the
+ *               offending electrode. This is the default because it is what the board ships as.
+ * LEADS_OFF_AC: two electrodes (RA, LA only). LO+ high means SOME electrode is off and the part
+ *               cannot say which; LO- is unused and sits low forever. Polling it here would be
+ *               a permanent false negative, which is the dangerous direction: leads-off failing
+ *               open lets a railed trace through as if it were a recording.
+ *
+ * Defined with #ifndef so a test harness or a build flag can select the other mode without
+ * editing the sketch.
+ */
+#define LEADS_OFF_DC 0
+#define LEADS_OFF_AC 1
+#ifndef LEADS_OFF_MODE
+#define LEADS_OFF_MODE LEADS_OFF_DC
+#endif
+
+#if LEADS_OFF_MODE == LEADS_OFF_DC
+static const char *LEADS_OFF_MODE_NAME = "dc";
+static const int   N_ELECTRODES        = 3;
+#elif LEADS_OFF_MODE == LEADS_OFF_AC
+static const char *LEADS_OFF_MODE_NAME = "ac";
+static const int   N_ELECTRODES        = 2;
+#else
+#error "LEADS_OFF_MODE must be LEADS_OFF_DC or LEADS_OFF_AC"
+#endif
 
 /* ------------------------------------------------------------------ acquisition constants */
 static const uint32_t FS_RAW = 500;  // hardware timer rate
@@ -195,15 +237,32 @@ static void stopSampleTimer() {
 }
 
 /* ------------------------------------------------------------------ leads-off detection
- * The AD8232 drives LO+ and LO- HIGH when it detects that the corresponding electrode has
- * lost contact. Recording through a lead-off event is worse than not recording: the amplifier
- * rails, the trace becomes a large step, and after z-scoring that step is the loudest feature
- * in the record. The model would then be reading an artifact, and because the artifact is a
- * property of the device rather than the person, it would corrupt the cross-device comparison
- * in a way no amount of downstream analysis can detect.
+ * Recording through a lead-off event is worse than not recording: the amplifier rails, the
+ * trace becomes a large step, and after z-scoring that step is the loudest feature in the
+ * record. The model would then be reading an artifact, and because the artifact is a property
+ * of the device rather than the person, it would corrupt the cross-device comparison in a way
+ * no amount of downstream analysis can detect.
+ *
+ * WHICH PINS ARE MEANINGFUL DEPENDS ON THE MODE, so this is not the same test in both builds:
+ *
+ *   dc mode (three electrodes): the part checks each input separately and raises LO+ for the
+ *     +IN/LA electrode and LO- for the -IN/RA electrode, so both pins carry information.
+ *   ac mode (two electrodes): the part injects a 100 kHz current through the two 10 MOhm bias
+ *     resistors and raises LO+ when the loop impedance goes high. It cannot tell which side
+ *     opened, and LO- "is not used and remains in a logic low state" (Rev. A, p.19). OR-ing
+ *     LO- in would be harmless arithmetically but it would document a check that does not
+ *     exist, and the bring-up checklist would then ask for a transition that can never happen.
+ *
+ * Note that neither mode detects a third failure the RL electrode can produce: in dc mode a
+ * detached RL leaves the subject's common-mode potential undefined, which usually rails one
+ * input and does show up as leads-off, but "usually" is not "always". Watch the trace.
  */
 static inline bool leadsOff() {
+#if LEADS_OFF_MODE == LEADS_OFF_DC
   return digitalRead(PIN_LO_P) == HIGH || digitalRead(PIN_LO_M) == HIGH;
+#else
+  return digitalRead(PIN_LO_P) == HIGH;
+#endif
 }
 
 /* ------------------------------------------------------------------ filter design
@@ -358,6 +417,10 @@ static void emitCsv(const RawStats &s) {
   Serial.printf("#fs_out=%lu n=%u fs_raw=%lu decim=%lu taps=%u cut_hz=%.1f\n",
                 (unsigned long)FS_OUT, N_OUT, (unsigned long)FS_RAW,
                 (unsigned long)DECIM, N_TAPS, FIR_CUT_HZ);
+  // The electrode topology travels with the recording. A gel three-electrode capture and a
+  // dry two-pad capture are different experiments, and six months later the npz is the only
+  // thing left that remembers which one this was.
+  Serial.printf("#leads_off=%s electrodes=%d\n", LEADS_OFF_MODE_NAME, N_ELECTRODES);
   Serial.printf("#adc_mean=%.1f adc_sd=%.2f adc_min=%u adc_max=%u clipped=%lu\n",
                 s.mean, s.sd, s.vmin, s.vmax, (unsigned long)s.n_clipped);
   if (s.n_clipped > 0) {
@@ -377,7 +440,16 @@ static void emitCsv(const RawStats &s) {
 /* ------------------------------------------------------------------ record */
 static void record() {
   if (leadsOff()) {
-    Serial.println(F("#ERROR leads_off (LO+ or LO- is high); grip both pads and retry"));
+#if LEADS_OFF_MODE == LEADS_OFF_DC
+    // dc mode can name the electrode, so it does: "one of them is loose" is a much worse
+    // message to debug at the bench than "the RA one is loose".
+    Serial.printf("#ERROR leads_off lo_p=%d lo_m=%d (lo_p high = LA/+IN off, "
+                  "lo_m high = RA/-IN off); reseat all three electrodes and retry\n",
+                  digitalRead(PIN_LO_P), digitalRead(PIN_LO_M));
+#else
+    Serial.println(F("#ERROR leads_off lo_p=1 (ac mode reports that an electrode is off, "
+                     "not which one); grip both pads and retry"));
+#endif
     return;
   }
 
@@ -435,6 +507,9 @@ void setup() {
   Serial.printf("#config fs_raw=%lu fs_out=%lu n_out=%u n_raw=%lu taps=%u cut_hz=%.1f\n",
                 (unsigned long)FS_RAW, (unsigned long)FS_OUT, N_OUT,
                 (unsigned long)N_RAW, N_TAPS, FIR_CUT_HZ);
+  // Printed at boot as well as in every record, because the first bring-up question is
+  // "is this firmware expecting the same board I actually strapped?".
+  Serial.printf("#config leads_off=%s electrodes=%d\n", LEADS_OFF_MODE_NAME, N_ELECTRODES);
   Serial.println(F("#send 'r' to record 10 s, 's' for lead status"));
 }
 
@@ -444,8 +519,16 @@ void loop() {
   if (c == 'r' || c == 'R') {
     record();
   } else if (c == 's' || c == 'S') {
-    Serial.printf("#STATUS lo_p=%d lo_m=%d adc=%d\n",
+    // lo_m is still printed in ac mode, annotated, rather than hidden: seeing a hard 0 next to
+    // the word "unused" is what stops someone spending an afternoon wondering why it never
+    // toggles. leads_off= is repeated here so a status line alone identifies the build.
+#if LEADS_OFF_MODE == LEADS_OFF_DC
+    Serial.printf("#STATUS leads_off=dc lo_p=%d lo_m=%d adc=%d\n",
                   digitalRead(PIN_LO_P), digitalRead(PIN_LO_M), analogRead(PIN_ECG));
+#else
+    Serial.printf("#STATUS leads_off=ac lo_p=%d lo_m=%d (lo_m is unused in ac mode) adc=%d\n",
+                  digitalRead(PIN_LO_P), digitalRead(PIN_LO_M), analogRead(PIN_ECG));
+#endif
   }
   // Anything else (newlines from the serial monitor, stray bytes) is ignored on purpose.
 }

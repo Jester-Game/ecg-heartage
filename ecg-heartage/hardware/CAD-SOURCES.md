@@ -56,8 +56,9 @@ pull the current file from GitLab. Source geometry (FreeCAD `.FCStd`) lives at
 
 <https://github.com/adafruit/Adafruit_CAD_Parts>
 
-472 top-level folders, one per Adafruit product ID, most containing `.step` plus `.f3d` and often
-`.stl` and a preview image. No account needed. This is your source for board-level and module-level
+The GitHub API returns 472 entries in the root tree: **469 directories plus 3 files**
+(`.DS_Store`, `LICENSE`, `README.md`). So it is 469 product folders, one per Adafruit product ID,
+most containing `.step` plus `.f3d` and often `.stl` and a preview image. No account needed. This is your source for board-level and module-level
 models: displays, LiPo cells, dev boards, switches.
 
 Folder contents I verified by listing them directly:
@@ -152,6 +153,20 @@ The datasheet also confirms the thumb-pad approach is a supported topology: "Two
 configurations" is a front-page feature, and Figure 64 specifies "the heart rate signal is measured
 at the hands with stainless steel electrodes" **[VERIFIED]**.
 
+**But which of the two the SparkFun board is wired for is not a free choice, and it decides how
+many pads your enclosure needs.** The same Eagle file gives the answer: `R19`, a 0 ohm from the
+`AC/!DC` pin to `GND`, is populated, and `R20`, the 0 ohm that would take that pin to `3.3V`, is
+DNP **[VERIFIED]** (parsed from the netlist: net `N$11` = `U1.AC/!DC`, `R19.2`, `R20.1`; `R19.1`
+is on `GND`; `R20.2` is on `3.3V`). Grounding that pin selects dc leads-off, which the datasheet
+says "is used in three-electrode configurations only" (Rev. A, p.18) **[VERIFIED]**. The
+board's two 10 MOhm input bias resistors are likewise returned to `+VS` through a populated
+`R17`, with `R18` DNP as the alternative termination **[VERIFIED]**, which is the dc-mode pull-up
+arrangement rather than the ac-mode bias path.
+
+**Design the enclosure for three electrodes: RA, LA and a driven RL contact.** A two-pad
+enclosure commits you to the ac-mode rework described in `BOM.md` section 2, and it is much
+cheaper to leave a third pad pocket in the model than to add one to a printed shell later.
+
 Datasheet: <https://cdn.sparkfun.com/datasheets/Sensors/Biometric/AD8232.pdf> (Analog Devices AD8232
 Rev. A, 28 pages).
 
@@ -227,9 +242,28 @@ Official drawings, both downloaded and read:
 | Board | Outline | Mounting hole pattern | Edge inset | Source |
 |---|---|---|---|---|
 | Pi Zero 2 W | 65 x 30 mm | 58 x 23 mm | 3.5 mm all round | **[VERIFIED]** drawing; 58 and 23 are **[DERIVED]** as 65 - 2(3.5) and 30 - 2(3.5), consistent with the drawing's own 23 callout |
-| Pi 5 | 85 x 56 mm | 58 x 49 mm | 3.5 mm all round | **[VERIFIED]** drawing shows 85, 56, 58, 49 and 3.5 directly |
+| Pi 5 | 85 x 56 mm | 58 x 49 mm | 3.5 mm from three edges, **23.5 mm from the fourth** (the USB/Ethernet end) | **[VERIFIED]** drawing shows 85, 56, 58, 49 and 3.5 directly; the 23.5 is **[DERIVED]**, see the arithmetic below |
 
-Both take M2.5 hardware. The Pi 5 drawing carries both a `ø2.7` and a `ø3` callout on through-features
+**The Pi 5 hole pattern is not symmetric along the board's length, and assuming it is puts your
+bosses 20 mm out.** Do the subtraction:
+
+```
+width:   56 - 49 = 7   -> 3.5 mm on each long edge, symmetric
+length:  85 - 58 = 27  -> NOT 2 x 3.5. The holes sit 3.5 mm from one short
+                          end and 85 - 58 - 3.5 = 23.5 mm from the other.
+```
+
+The Pi Zero 2 W row above really is symmetric (65 - 58 = 7 and 30 - 23 = 7), which is exactly why
+carrying "3.5 mm all round" across to the Pi 5 looks harmless and is not. Confirmed against the
+drawing's own vector geometry rather than by reading callouts: the four mounting-hole keepout
+circles are equal in diameter and their centres form a rectangle 164.4 x 138.8 PDF units, which at
+the drawing's 1:1 scale (2.8346 units/mm) is 58.00 x 48.97 mm; the board's top edge line runs
+223.9 units (79.0 mm = 85 - 2 x 3 mm corner radius) between x = 7.4 and x = 231.3, so the outline
+spans x = -1.10 to 239.80 and the hole columns at x = 8.8 and x = 173.2 sit (8.8 + 1.10)/2.8346 =
+3.49 mm and (239.80 - 173.2)/2.8346 = 23.50 mm from the two ends. The far end is the one the
+connectors overhang, that is, USB and Ethernet.
+
+Both boards take M2.5 hardware. The Pi 5 drawing carries both a `ø2.7` and a `ø3` callout on through-features
 and at the resolution I could read I could not unambiguously assign each callout to a specific hole,
 so **measure a physical board or a trusted STEP before you commit to a boss outside diameter**. Allow
 a 6 mm diameter keepout around each hole for the screw head and washer. Pi 5 board thickness plus
@@ -318,7 +352,7 @@ GrabCAD alternative, page confirmed to load: <https://grabcad.com/library/jst-ph
 | Source | Formats | Account required | Notes |
 |---|---|---|---|
 | **KiCad `kicad-packages3D`** (<https://gitlab.com/kicad/libraries/kicad-packages3D>) | STEP, WRL | No | Best coverage of discretes and connectors. Raw file download verified working. Source geometry in a separate repo. |
-| **Adafruit CAD Parts** (<https://github.com/adafruit/Adafruit_CAD_Parts>) | STEP, F3D, often STL | No | 472 folders keyed by Adafruit product ID. Only covers Adafruit parts. |
+| **Adafruit CAD Parts** (<https://github.com/adafruit/Adafruit_CAD_Parts>) | STEP, F3D, often STL | No | 469 folders keyed by Adafruit product ID (472 root-tree entries, of which 3 are files). Only covers Adafruit parts. |
 | **SparkFun 3D_Models** (<https://github.com/sparkfun/3D_Models>) | STEP, IGES, STL, SolidWorks source, per the repo README | No | 841 product folders, but coverage is patchy. The AD8232 folder (12650) has no geometry, only `eagleUp.json`. Check before relying on it. |
 | **SparkFun / Adafruit product pages and design files** | Eagle `.brd`/`.sch`, KiCad, PDF drawings | No | Most authoritative for board outlines and hole patterns. Parse the `.brd` directly, as shown above. |
 | **Raspberry Pi PIP** (<https://pip.raspberrypi.com/>, <https://datasheets.raspberrypi.com/>) | PDF drawings only | No | Official mechanical drawings for every board. **No STEP or CAD files published.** |
@@ -362,12 +396,18 @@ electrode impedance is small and well matched."
 
 Translation into mechanical requirements:
 
-- The two pads must be **identical** in material, area, and surface finish. Not "roughly the same."
-  Cut both from the same stock, finish both the same way.
-- The two electrode wires must be the **same length and the same route**, run as a tight twisted or
-  parallel pair, symmetric about the board centreline.
+- The two **measurement** pads (RA and LA) must be **identical** in material, area, and surface
+  finish. Not "roughly the same." Cut both from the same stock, finish both the same way.
+- The two measurement wires must be the **same length and the same route**, run as a tight twisted
+  or parallel pair, symmetric about the board centreline.
 - The pads must be **electrically isolated from each other by the enclosure**, with no shared metal
   and no leakage path.
+- There is a **third pad, RL**, and it is not optional in the default topology: the board ships in
+  dc leads-off mode, which needs a driven electrode (section 2). It carries the right-leg-drive
+  output rather than a measurement, so it does not have to match RA and LA in area or finish, and
+  its wire does not have to be length-matched to theirs. It does have to be isolated from both of
+  them by the same rules, and its wire should not be bundled into the RA/LA twisted pair, because
+  RLD is a driven low-impedance node and coupling it into the pair unbalances them.
 
 ### 4.2 Electrode isolation and wire routing
 
@@ -384,8 +424,10 @@ Concrete rules:
   PETG, or nylon, and not in any "conductive" or "ESD-safe" filament. CF-filled filaments have low
   enough surface resistivity to matter across a 20 mm gap between 9 cm² pads. Plain PETG, ASA, ABS,
   PLA, or PA are all fine.
-- **No metal fasteners spanning the two pads.** Each pad is an isolated island. If you retain a pad
-  with a screw, that screw must not thread into anything that also touches the other pad.
+- **No metal fasteners spanning any two pads.** Each of the three pads is an isolated island. If
+  you retain a pad with a screw, that screw must not thread into anything that also touches
+  another pad. The RL pad is included in this rule: shorting RL to either input feeds the drive
+  signal straight back into the measurement.
 - **Surface creepage.** Design at least **20 mm** of unbroken insulating surface between the nearest
   edges of the two pads, on both the outside face and any internal path **[ESTIMATE]**. Break the
   outside path with a recessed groove 1 mm deep and 2 mm wide across the middle of the device so that
@@ -456,6 +498,8 @@ AC-001 118 x 62 x 15 mm, 9 cm² electrode.
 | Pad material | **304 or 316 stainless**, bead-blasted or brushed, no coating | The datasheet specifies stainless for hands measurement. Do not use plated brass; the plating wears through and you get a galvanic junction with a drifting half-cell potential, which is the exact thing the 0.5 Hz high-pass is fighting. |
 | Body edge fillet | 3 mm | Comfort in a sustained grip. |
 | Grip relief | Concave scallop 1.5 mm deep along both long edges where the fingers wrap | Locates the hands repeatably, which improves measurement-to-measurement consistency of contact area. |
+| **RL pad** | **20 x 30 mm = 6.0 cm², on the underside, centred under the grip-relief scallop on one long edge** | The third, driven electrode the default topology requires (section 2). It is not a measurement electrode, so it does not have to match RA/LA in area or finish; it only has to make reliable skin contact somewhere a hand already touches. Putting it on the underside under the fingers means the user does not have to be told about it. **[ESTIMATE]** on every number here. |
+| RL pad isolation | Same creepage rule as the pair: **20 mm minimum** of unbroken insulating surface to either measurement pad, on the outside face and internally | RL sits at the RLD output. A leakage path from RL to either input injects the drive signal into the measurement (section 4.2). |
 
 I am not naming specific stainless disc part numbers because I could not verify current availability
 or dimensions from a supplier in this session. Specify the geometry above and buy any 304/316 sheet
@@ -469,10 +513,11 @@ Verified board data, collected in one place:
 |---|---|---|---|---|
 | SparkFun AD8232 SEN-12650 | 35.56 x 27.94 | 30.48 x 22.86, 2.54 mm inset | 3.302 | M3 or #4-40 |
 | ESP32-S3-DevKitC-1 v1.1 | 62.74 x 25.40 | none | n/a | edge clamp only |
-| Pi Zero 2 W | 65 x 30 | 58 x 23, 3.5 mm inset | see note | M2.5 |
-| Pi 5 | 85 x 56 | 58 x 49, 3.5 mm inset | see note, ø2.7 / ø3 callouts | M2.5 |
+| Pi Zero 2 W | 65 x 30 | 58 x 23, 3.5 mm inset all round | see note | M2.5 |
+| Pi 5 | 85 x 56 | 58 x 49, 3.5 mm from three edges and 23.5 mm from the USB/Ethernet end | see note, ø2.7 / ø3 callouts | M2.5 |
 
-Note on Pi hole diameter: verify against a physical board. See section 2.
+Note on Pi hole diameter: verify against a physical board. See section 2. Note on the Pi 5 inset:
+it is **not** 3.5 mm all round. 85 - 58 = 27, not 7. Section 2 shows the derivation.
 
 Standoffs and bosses, all **[ESTIMATE]** based on standard practice:
 
@@ -480,9 +525,11 @@ Standoffs and bosses, all **[ESTIMATE]** based on standard practice:
   routinely stand 2.5 to 3 mm proud of the solder side, and you need clearance plus a little slack.
   The SparkFun AD8232 has two through-hole headers, so it needs the 4 mm.
 - **Boss height under an all-SMD board: 2.5 mm.**
-- **Boss outside diameter: hole diameter + 3 mm.** So 6.5 mm OD for the AD8232's 3.302 mm holes,
-  5.7 mm OD for the Pi's M2.5. Keep the boss OD inside the 6 mm keepout circle that Raspberry Pi
-  specifies, or relieve the top of the boss.
+- **Boss outside diameter: hole diameter + 3 mm.** So 6.3 mm OD for the AD8232's 3.302 mm holes
+  (3.302 + 3 = 6.302) and 5.7 mm OD for the Pi's ø2.7 (2.7 + 3 = 5.7). The Pi's boss then fits
+  inside the 6 mm keepout circle on the Raspberry Pi drawing; the AD8232's does not need to,
+  since that keepout is a Raspberry Pi callout. If you round these up for tidiness, round the
+  boss, not the rule, and check the keepout again afterwards.
 - **Fastening.** Two good options.
   - *Self-tapping screws into printed bosses*: pilot hole = screw major diameter minus 0.4 mm.
     M3 self-tapper into a 2.6 mm pilot. M2.5 into a 2.1 mm pilot. Good for three or four
@@ -508,7 +555,7 @@ Suggested arrangement along the device's long axis, **[ESTIMATE]** but grounded 
 facts in section 4.1:
 
 ```
-[ thumb pad L ]              [ 20-25 mm insulating gap ]              [ thumb pad R ]
+[ thumb pad L = LA ]         [ 20-25 mm insulating gap ]         [ thumb pad R = RA ]
       |                                                                     |
       +------- twisted pair, matched length, symmetric about centreline ----+
                                      |
@@ -517,10 +564,18 @@ facts in section 4.1:
    |  (analog end)      |   (digital mid)           |   (power end)     |
    ==================================================================
         <----------- 25 mm min ----------><--------- 15 mm min -------->
+                    |
+            single wire, NOT in the pair
+                    |
+           [ RL pad, underside, under the finger scallop ]
 ```
 
 - **AD8232 at the analog end**, centred between the two pads, so both electrode wires are the same
   length. This is the single most important placement decision.
+- **RL wire routed on its own**, from the breakout's `RL` connection to the underside pad, not
+  bundled into the RA/LA twisted pair **[ESTIMATE]**. RLD is a driven low-impedance output; running
+  it alongside the pair couples it asymmetrically into two 5 GΩ nodes, which is the balance that
+  CMRR depends on. Cross it at 90 degrees if it has to cross.
 - **MCU and radio at least 25 mm from the AD8232 body and from any part of the electrode wiring**
   **[ESTIMATE]**. The AD8232 draws 170 µA typical **[VERIFIED]**; a Wi-Fi transmit burst draws
   current three orders of magnitude larger, in packets, and that current step lands on the supply
@@ -563,8 +618,9 @@ integrated pads. All **[ESTIMATE]**.
 - **Pull test target: 50 N** applied to the cable for 30 s with no movement at the internal joint and
   no visible strain on the wire insulation. That is roughly the force of a firm yank and it is well
   above anything the device sees in normal use.
-- **Electrode wiring specifically:** capture both wires of the pair in the *same* channel so their
-  routing stays matched. Do not strain-relieve them independently.
+- **Electrode wiring specifically:** capture both wires of the RA/LA pair in the *same* channel so
+  their routing stays matched. Do not strain-relieve them independently. Give the RL wire its own
+  channel, for the same reason it gets its own route in section 4.5.
 
 ### 4.7 Printing
 
@@ -636,11 +692,12 @@ inserts. Avoid snap fits for the first few revisions; you will be opening this c
 
 ### 4.8 Parameterize these in OnShape
 
-Drive the whole model from a single variable studio. These seven are the ones you will actually
+Drive the whole model from a single variable studio. These eight are the ones you will actually
 change, in the order you will change them:
 
 | # | Variable | Start value | Why it changes |
 |---|---|---|---|
+| 0 | `RL_W`, `RL_L` | 20, 30 mm | The driven third pad. Zero it out only if you have actually done the ac-mode board rework; on a stock board the device does not work without it. Make it a variable rather than fixed geometry, because where a finger lands is the thing you will iterate on. |
 | 1 | `PAD_W` | 25 mm | Thumb coverage. You will test this on real hands and it will move. |
 | 2 | `PAD_L` | 36 mm | Pad area, and therefore contact impedance. Trades against body length. |
 | 3 | `PAD_GAP` | 25 mm | Creepage and grip comfort. The one number that trades signal integrity against ergonomics, so expect to sweep it. |
@@ -649,9 +706,12 @@ change, in the order you will change them:
 | 6 | `BOSS_H` | 4.0 mm | Standoff height under the AD8232. Changes the moment you swap the AD8232 breakout for a different board or trim the header tails. |
 | 7 | `BODY_L`, `BODY_W`, `BODY_T` | 110, 55, 18 mm | Overall envelope. Everything else should be positioned relative to these, not to absolute coordinates. |
 
-Optional eighth if you plan to try both a Pi and an ESP32: `PCB_HOLE_X` / `PCB_HOLE_Y` as a pair
+Optional ninth if you plan to try both a Pi and an ESP32: `PCB_HOLE_X` / `PCB_HOLE_Y` as a pair
 driving the boss pattern, so you can flip between 30.48 x 22.86 (AD8232), 58 x 23 (Pi Zero 2 W) and
-58 x 49 (Pi 5) by changing two numbers.
+58 x 49 (Pi 5) by changing two numbers. Pair them with a `PCB_HOLE_INSET_X` / `PCB_HOLE_INSET_Y`,
+because the pattern is not centred on every board: the Pi 5's holes sit 3.5 mm from three edges and
+23.5 mm from the fourth (section 2). Positioning the boss pattern by "centre it on the board" is
+exactly the shortcut that puts the Pi 5 bosses 20 mm out.
 
 Two modelling habits that make the sweep cheap:
 
@@ -693,4 +753,15 @@ Stated plainly so you do not treat these as checked.
    measured or cited values. The press-fit clearance in particular is printer-specific and the test
    coupon in section 4.7 is not optional.
 10. **The generic purple AD8232 module's dimensions.** I have no verified outline for it. The
-    SparkFun numbers in this document apply to SEN-12650 only.
+    SparkFun numbers in this document apply to SEN-12650 only. Its `AC/DC` strapping is likewise
+    unverified, so the three-electrode conclusion in section 2 is a SEN-12650 statement, not a
+    statement about every AD8232 breakout.
+11. **Where the RL pad should actually go, and how big it needs to be.** That the default topology
+    needs a third driven electrode is **[VERIFIED]** from the datasheet and the SparkFun netlist.
+    The 20 x 30 mm underside pad in section 4.3 is **[ESTIMATE]** in every dimension: no
+    literature was consulted for the minimum area of a driven electrode, and nobody has held the
+    device. Expect this to be the first thing that moves after the first grip test.
+12. **The 23.5 mm Pi 5 hole inset was derived, not read off a callout.** The drawing prints 85,
+    56, 58, 49 and a single 3.5. The 23.5 comes from 85 - 58 - 3.5 and is corroborated by the
+    drawing's vector geometry (section 2). Anyone committing bosses to a print should still
+    measure a physical board, which is the same advice as item 5.

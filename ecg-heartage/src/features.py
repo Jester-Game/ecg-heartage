@@ -23,7 +23,9 @@ from __future__ import annotations
 import json
 import subprocess
 import time
+import warnings
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 from scipy.signal import butter, filtfilt, find_peaks, peak_widths
@@ -46,6 +48,10 @@ QRS_BAND_HZ = (5.0, 20.0)
 QRS_HEIGHT_FRAC = 0.35   # threshold as a fraction of the 99th percentile of the energy signal
 REFRACTORY_S = 0.20      # physiological floor on RR: nothing beats faster than 300 bpm
 SEARCH_S = 0.06          # window for snapping an energy peak back onto the raw R wave
+
+# Fraction of bootstrap resamples that may be dropped before the resulting CI stops being
+# comparable to a clean one and has to announce itself.
+MAX_DISCARD_FRAC = 0.05
 
 FEATURE_NAMES: list[str] = [
     "hr_mean_bpm",
@@ -75,20 +81,75 @@ def git_sha() -> str:
         return "unknown"
 
 
-def bootstrap_ci(fn, *arrays, n_boot: int = 1000, seed: int = 0, alpha: float = 0.05):
-    """Percentile bootstrap CI, same convention as train_baseline.py so the numbers compare."""
+class BootstrapCI(NamedTuple):
+    """A percentile interval plus the bookkeeping needed to judge whether to believe it.
+
+    lo and hi stay in positions 0 and 1 so index-based use keeps working, but the counts travel
+    with the interval: a CI built from 3 surviving resamples is not the same object as one built
+    from 1000, and no caller can tell them apart if only the endpoints are returned.
+    """
+
+    lo: float
+    hi: float
+    n_used: int
+    n_discarded: int
+
+
+def bootstrap_ci(fn, *arrays, n_boot: int = 1000, seed: int = 0,
+                 alpha: float = 0.05) -> BootstrapCI:
+    """Percentile bootstrap CI, same convention as train_baseline.py so the numbers compare.
+
+    Resamples on which `fn` raises ValueError or returns a non-finite value are dropped, because
+    a resample that happens to be single-class genuinely has no AUC. Both paths have to be
+    handled: sklearn 1.8's roc_auc_score does not raise for a single-class y_true, it warns and
+    returns NaN, so guarding only the exception would have caught nothing while the NaN filter
+    quietly did the discarding.
+
+    The escape hatch is narrow and audited rather than silent. ValueError is also what sklearn
+    raises for mismatched shapes, NaN inputs and other real bugs, and NaN is what a metric returns
+    when it has given up, so dropping either without a count would let a thoroughly broken metric
+    produce an interval indistinguishable from a healthy one. Hence the discards are counted and
+    returned, losing more than MAX_DISCARD_FRAC of them warns, and losing all of them raises
+    instead of yielding a NaN interval.
+    """
     rng = np.random.default_rng(seed)
     n = len(arrays[0])
-    stats = np.empty(n_boot)
+    stats = np.full(n_boot, np.nan)
+    first_error = ""
     for b in range(n_boot):
         idx = rng.integers(0, n, n)
         try:
             stats[b] = fn(*[a[idx] for a in arrays])
-        except ValueError:  # a resample that ends up single-class breaks AUC
-            stats[b] = np.nan
-    stats = stats[~np.isnan(stats)]
+        except ValueError as exc:  # a resample that ends up single-class breaks AUC
+            first_error = first_error or f"{type(exc).__name__}: {exc}"
+
+    good = np.isfinite(stats)          # covers both raised errors and metrics returning NaN
+    n_discarded = int(n_boot - good.sum())
+    stats = stats[good]
+    if stats.size == 0:
+        raise ValueError(
+            f"bootstrap_ci: all {n_boot} resamples were discarded, so there is no interval to "
+            f"report. A metric that fails on every resample is broken, not unlucky. "
+            f"First error: {first_error or 'metric returned non-finite values'}"
+        )
+    if n_discarded > MAX_DISCARD_FRAC * n_boot:
+        warnings.warn(
+            f"bootstrap_ci: discarded {n_discarded}/{n_boot} resamples "
+            f"({100.0 * n_discarded / n_boot:.1f}%). The interval is built from {stats.size} "
+            f"resamples and is not comparable to one computed from all {n_boot}. "
+            f"First error: {first_error or 'metric returned non-finite values'}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     lo, hi = np.percentile(stats, [100 * alpha / 2, 100 * (1 - alpha / 2)])
-    return float(lo), float(hi)
+    return BootstrapCI(float(lo), float(hi), int(stats.size), n_discarded)
+
+
+def _ci_note(ci: BootstrapCI) -> str:
+    """Suffix printed next to a CI so a thinned bootstrap is visible where the number is read."""
+    if ci.n_discarded == 0:
+        return ""
+    return f"   [{ci.n_discarded}/{ci.n_used + ci.n_discarded} resamples discarded]"
 
 
 def cnn_val_reference() -> dict | None:
@@ -122,12 +183,21 @@ def _band_power(X: np.ndarray, fs: int) -> np.ndarray:
 
     Chunked because the complex spectrum of the full 21.5k-record array is several hundred MB
     and there is no reason to hold all of it.
+
+    Every band mask is intersected with the same support as the denominator, so the numerator can
+    never contain energy the denominator does not and the three fractions sum to at most 1 by
+    construction. The DC bin is what makes this matter: it carries the mean of the record, which
+    on an un-normalised signal dwarfs everything else, and counting it in the 0-5 Hz numerator but
+    not in the total turned "relative power" into an unbounded function of the offset (a unit 2 Hz
+    sine read 1.00 at zero offset, 5.00 at +1 and 401 at +10). data/ptbxl_leadI.npz is z-scored so
+    this was latent there, but degrade_batch(renormalize=False) hands back exactly the kind of
+    offset signal the module docstring promises to support.
     """
     n = X.shape[1]
     freqs = np.fft.rfftfreq(n, d=1.0 / fs)
     edges = [(0.0, 5.0), (5.0, 15.0), (15.0, 40.0)]
-    masks = [(freqs >= lo) & (freqs < hi) for lo, hi in edges]
     total_mask = (freqs > 0.0) & (freqs <= 50.0)
+    masks = [total_mask & (freqs >= lo) & (freqs < hi) for lo, hi in edges]
 
     out = np.empty((X.shape[0], len(edges)), dtype=np.float64)
     for start in range(0, X.shape[0], 2048):
@@ -292,7 +362,7 @@ def run_baseline(seed: int = 0) -> dict:
     mae_ridge = float(mean_absolute_error(age_va, p_ridge))
     ci_ridge = bootstrap_ci(_mae, age_va, p_ridge, seed=seed)
     print(f"  Ridge(alpha=1)                 MAE {mae_ridge:6.2f}   "
-          f"95% CI [{ci_ridge[0]:.2f}, {ci_ridge[1]:.2f}]")
+          f"95% CI [{ci_ridge.lo:.2f}, {ci_ridge.hi:.2f}]{_ci_note(ci_ridge)}")
 
     gbr = GradientBoostingRegressor(
         n_estimators=300, learning_rate=0.05, max_depth=3, subsample=0.9, random_state=seed
@@ -301,7 +371,7 @@ def run_baseline(seed: int = 0) -> dict:
     mae_gbr = float(mean_absolute_error(age_va, p_gbr))
     ci_gbr = bootstrap_ci(_mae, age_va, p_gbr, seed=seed)
     print(f"  GradientBoostingRegressor      MAE {mae_gbr:6.2f}   "
-          f"95% CI [{ci_gbr[0]:.2f}, {ci_gbr[1]:.2f}]")
+          f"95% CI [{ci_gbr.lo:.2f}, {ci_gbr.hi:.2f}]{_ci_note(ci_gbr)}")
 
     const = float(age_tr.mean())
     mae_const = float(np.abs(age_va - const).mean())
@@ -319,7 +389,7 @@ def run_baseline(seed: int = 0) -> dict:
     auc_lr = float(roc_auc_score(sex_va, q_lr))
     ci_lr = bootstrap_ci(roc_auc_score, sex_va, q_lr, seed=seed)
     print(f"  LogisticRegression             AUC {auc_lr:6.3f}   "
-          f"95% CI [{ci_lr[0]:.3f}, {ci_lr[1]:.3f}]")
+          f"95% CI [{ci_lr.lo:.3f}, {ci_lr.hi:.3f}]{_ci_note(ci_lr)}")
 
     gbc = GradientBoostingClassifier(
         n_estimators=300, learning_rate=0.05, max_depth=3, subsample=0.9, random_state=seed
@@ -328,7 +398,7 @@ def run_baseline(seed: int = 0) -> dict:
     auc_gbc = float(roc_auc_score(sex_va, q_gbc))
     ci_gbc = bootstrap_ci(roc_auc_score, sex_va, q_gbc, seed=seed)
     print(f"  GradientBoostingClassifier     AUC {auc_gbc:6.3f}   "
-          f"95% CI [{ci_gbc[0]:.3f}, {ci_gbc[1]:.3f}]")
+          f"95% CI [{ci_gbc.lo:.3f}, {ci_gbc.hi:.3f}]{_ci_note(ci_gbc)}")
     print(f"  majority class                 AUC  0.500   <- trivial floor")
 
     print("\n" + "-" * 74)
@@ -399,14 +469,23 @@ def run_baseline(seed: int = 0) -> dict:
         },
         "val": {
             "age_mae_ridge": mae_ridge,
-            "age_mae_ridge_ci": list(ci_ridge),
+            "age_mae_ridge_ci": [ci_ridge.lo, ci_ridge.hi],
             "age_mae_gbr": mae_gbr,
-            "age_mae_gbr_ci": list(ci_gbr),
+            "age_mae_gbr_ci": [ci_gbr.lo, ci_gbr.hi],
             "age_mae_constant": mae_const,
             "sex_auc_logreg": auc_lr,
-            "sex_auc_logreg_ci": list(ci_lr),
+            "sex_auc_logreg_ci": [ci_lr.lo, ci_lr.hi],
             "sex_auc_gbc": auc_gbc,
-            "sex_auc_gbc_ci": list(ci_gbc),
+            "sex_auc_gbc_ci": [ci_gbc.lo, ci_gbc.hi],
+        },
+        # How many bootstrap resamples each interval actually rests on. Recorded rather than
+        # assumed, so a CI that quietly lost most of its resamples cannot be read as a clean one.
+        "bootstrap_resamples_discarded": {
+            "age_mae_ridge_ci": ci_ridge.n_discarded,
+            "age_mae_gbr_ci": ci_gbr.n_discarded,
+            "sex_auc_logreg_ci": ci_lr.n_discarded,
+            "sex_auc_gbc_ci": ci_gbc.n_discarded,
+            "n_boot": ci_ridge.n_used + ci_ridge.n_discarded,
         },
         "cnn_val_reference": cnn,
         "trivial_baselines": {
