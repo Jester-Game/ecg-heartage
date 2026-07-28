@@ -369,6 +369,49 @@ All are being fixed. The lesson worth keeping: the adversarial pass earned its c
 defects that mattered most were both cases of an unexamined assumption rather than a coding
 mistake.
 
+## 2026-07-27 (evening): cost reduction and session wrap
+
+Sid asked whether the build could be cheaper. It can, by a lot, and the reason is a framing error
+in the original BOM rather than expensive parts.
+
+**`BOM.md` costs a demo device. The experiment needs a rig.** Those are different objects. The
+experiment needs real ECG through a cheap front end in the trained representation, and nothing
+else. On-device inference, display, battery and enclosure are all demo polish.
+
+New `hardware/MINIMAL-RIG.md`: **roughly $17**, versus $71.35 for the BOM MINIMUM tier and $156.07
+for RECOMMENDED. If any Arduino/ESP32/Pi is already on hand, marginal cost is **$11.99**.
+
+Cuts justified by our own measurements, not by guessing:
+- External ADS1115 ($14.95) cut because our quantization test gave median SNR 65.2 dB at 12 bits,
+  and performance only degrades below roughly 20 dB.
+- Display, battery, proto board, wire, buttons cut because the host laptop does all of it.
+- Wider bandwidth explicitly not purchased, because the bandwidth sweep showed 50 Hz to 15 Hz
+  costs only 0.25 yrs.
+
+**Open risk recorded honestly:** the ESP32 internal ADC is nonlinear as well as 12-bit, and we
+simulated quantization but NOT nonlinearity. So skipping the external ADC is cheaper than it is
+justified. Mitigation is to characterise the ADC against a reference, or fall back to the ADS1115
+if measured performance disappoints.
+
+Verified price: ShillehTek AD8232 kit $11.99, product page read today, includes electrodes and
+lead cables. NOT verified: ESP32-C3 SuperMini at ~$5, because Amazon served an anti-bot page.
+Flagged as unverified in the doc rather than stated as fact.
+
+### Two background tasks
+
+Both spun off from findings in this session:
+- README two-pad claim: **landed** (README now says two thumb pads plus a driven third contact).
+- `train_baseline.bootstrap_ci` has the same silent-swallow bug as the one fixed in `features.py`
+  (D7). Task was still running at wrap time, so `train_baseline.py` was deliberately left untouched
+  to avoid a conflict. **Check this landed before trusting any new CI from the trainer.**
+
+### Tomorrow
+
+Sensor testing with the AI models. The pieces that are ready and waiting: `degrade.py` presets to
+compare a real capture against, `final_eval.py` for held-out numbers, `calibrate.py` for the
+percentile readout, and `firmware/record_to_npz.py` to get a real recording into the exact npz
+format the model expects.
+
 ## Open questions
 
 - Does more capacity or longer training close the gap to the targets, or is lead I at 100 Hz a

@@ -78,5 +78,5 @@ python src/train_baseline.py
 
 ## Hardware (phase 2)
 
-AD8232 single-lead front-end (~$5), two stainless thumb pads, ESP32 or Pi Zero, small display,
-printed shell. Sample at 500 Hz, downsample to 100 Hz to match the training distribution.
+AD8232 single-lead front-end (~$5), two stainless thumb pads plus a driven third contact, ESP32 or
+Pi Zero, small display, printed shell. Sample at 500 Hz, downsample to 100 Hz to match the training distribution.
