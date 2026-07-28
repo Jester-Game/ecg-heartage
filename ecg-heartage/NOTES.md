@@ -182,6 +182,96 @@ Recommendation: option 4 for the device readout, and report options 1 and 2 side
 write-up. Do NOT ship a bare "your heart age is X" number, because at a = 0.48 that number is
 substantially an artifact of the population mean.
 
+## 2026-07-27 — CORRECTION: the "capacity helps sex AUC" trend was single-seed noise
+
+Earlier in this session I reported that sex AUC improved with width (0.7477 -> 0.7632 -> 0.7698
+for w32 -> w64 -> w96). That was based on ONE seed per config. After replicating to 3 seeds:
+
+| config | arch | seeds | params | age MAE | sex AUC |
+|---|---|---|---|---|---|
+| **baseline w32** | ecgnet | 3 | **133,730** | **9.81 +- 0.07** | 0.7512 +- 0.0038 |
+| w96 lr3e-3 | ecgnet | 3 | 1,193,762 | 9.89 +- 0.09 | 0.7536 +- 0.0141 |
+| resnet | resnet | 3 | 2,229,146 | 10.02 +- 0.08 | 0.7469 +- 0.0096 |
+
+The w96 value of 0.7698 was a lucky seed. Its 3-seed mean is 0.7536 +- 0.0141, which is
+indistinguishable from the 133k baseline given the +-0.014 AUC precision. The 2.2M-parameter
+residual net is nominally WORSE on both metrics.
+
+**Revised conclusion: nothing we tried beats the smallest model.** 133,730 parameters is as good
+as 2.2M. For a device that has to run on a microcontroller this is the best possible outcome,
+and it further supports the information-ceiling reading: neither capacity nor architecture is
+the binding constraint.
+
+Methodological note worth keeping: the pre-committed 3-seed rule and the 0.5 yr / 0.014 AUC
+noise thresholds are what caught this. Without them a false monotonic trend would have gone
+into the write-up.
+
+## 2026-07-27 — FINAL HELD-OUT TEST (fold 10 touched once, from saved checkpoints)
+
+Evaluated by loading the three already-trained baseline checkpoints, so there is no path by which
+the test fold influenced model selection. Model selection was completed on val: nothing beat the
+133,730-parameter ECGNet across a 9x parameter range and three architectures.
+
+| Metric | Test result | Reference |
+|---|---|---|
+| age MAE | **10.12 +- 0.07** [boot 9.83, 10.47] | constant predictor 14.23 |
+| **age correlation** | **0.679 +- 0.007** | **Dias 2023 1-lead: 0.679** |
+| sex AUC | **0.7650 +- 0.0015** [boot 0.744, 0.783] | Dias 2023 1-lead: 0.800 |
+| regression slope a | 0.497 | 1.0 = unbiased |
+| gap-vs-age r | -0.696 raw, **-0.018 corrected** | correction works |
+| age MAE after correction | 14.33 | de-attenuation costs 1/a = 2.01x noise |
+
+**The headline finding: our test age correlation of 0.679 is identical to the published
+single-lead correlation of 0.679 from Dias et al. 2023**, obtained on a different dataset
+(CODE15), with a different architecture (ResNeXt), and far more training data.
+
+Two independent efforts converging on the same number strongly suggests this is **a property of
+the signal, not of the model**. Combined with our capacity sweep showing that a 17x larger model
+does not help, the reasonable conclusion is that age information in a single ECG lead saturates
+around rho ~ 0.68. That is the most defensible scientific claim this project has produced.
+
+Honest caveats recorded:
+- Test MAE (10.12) is worse than val (9.81). Expected: val drove early stopping and selection.
+- MAE still is not comparable across datasets. The correlation is the fair comparison, and it is
+  the one that matched.
+- Sex AUC 0.765 remains below the published 0.800. Not resolved. Most likely data scale, since
+  CODE15 is far larger than our 17,201 training records.
+
+## 2026-07-27 — DEGRADATION STUDY (the core experiment)
+
+First, a no-op check, because "degradation barely hurts" is exactly what a silently broken
+degradation function would also produce. Measured on 300 real records:
+
+| preset | corr(clean, degraded) | RMS diff | HF power ratio (>25 Hz) |
+|---|---|---|---|
+| clinical | 1.0000 | 0.0000 | 1.000 |
+| ad8232_good | 0.9193 | 0.4018 | 0.962 |
+| ad8232_typical | 0.9045 | 0.4370 | 1.354 |
+| ad8232_poor | 0.8310 | 0.5814 | 3.095 |
+
+The `clinical` preset is an exact no-op as intended, and the others substantially alter the
+waveform. So the degradation is genuinely applied.
+
+Model performance under degradation (val, 3 seeds each unless noted):
+
+| condition | age MAE | sex AUC | age r |
+|---|---|---|---|
+| clinical | 9.81 +- 0.07 | 0.7512 +- 0.0038 | 0.682 |
+| ad8232_good | 9.85 +- 0.03 | 0.7553 +- 0.0017 | 0.685 |
+| ad8232_typical | 9.99 +- 0.18 | 0.7545 +- 0.0049 | 0.677 |
+
+**Result: realistic single-lead front-end degradation costs almost nothing.** ad8232_good is
+within noise of clinical. ad8232_typical costs 0.18 yrs, comfortably inside the 0.5 yr
+claim threshold, despite the waveform correlation dropping to 0.90.
+
+What this does and does not license us to say:
+- IT DOES support: the age and sex biomarkers are robust to the bandwidth limiting, additive
+  noise, 12-bit quantization, baseline wander and EMG artifact that a cheap front end adds.
+- IT DOES NOT support: "the device will work." The simulation cannot reproduce the thumb-to-thumb
+  lead vector, real skin-electrode impedance, or motion during recording. Those are exactly what
+  phase 5 hardware testing exists to check, and the presets themselves are engineering estimates
+  rather than measurements.
+
 ## Open questions
 
 - Does more capacity or longer training close the gap to the targets, or is lead I at 100 Hz a

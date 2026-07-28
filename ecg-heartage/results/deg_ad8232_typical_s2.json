@@ -1,0 +1,49 @@
+{
+  "tag": "deg_ad8232_typical",
+  "seed": 2,
+  "git": "ae328a4",
+  "args": {
+    "seed": 2,
+    "epochs": 40,
+    "bs": 128,
+    "lr": 0.003,
+    "width": 32,
+    "arch": "ecgnet",
+    "dropout": 0.2,
+    "strategy": "normalize",
+    "fixed_w": 20.0,
+    "tag": "deg_ad8232_typical",
+    "test": false,
+    "degrade": "{\"highpass_hz\": 0.5, \"lowpass_hz\": 40.0, \"snr_db\": 15.0, \"bits\": 12, \"wander_amp\": 0.15, \"wander_hz\": 0.3, \"emg_amp\": 0.08}",
+    "quiet": true
+  },
+  "params": 133730,
+  "age_scale": 16.63298797607422,
+  "device": "mps",
+  "platform": "macOS-26.5.2-arm64-arm-64bit",
+  "train_seconds": 29.2,
+  "best_epoch": 10,
+  "loss_weights": {
+    "age": 0.06012148878111699,
+    "sex": 1.0
+  },
+  "val": {
+    "age_mae": 9.927818298339844,
+    "age_rmse": 12.754064559936523,
+    "age_r": 0.6761257459034448,
+    "sex_auc": 0.7344565093753554,
+    "sex_acc": 0.5749649696403549,
+    "age_gap_mean": 1.8160638809204102,
+    "age_gap_std": 12.624107360839844,
+    "gap_vs_age_r": -0.736147671044951,
+    "n": 2141,
+    "age_mae_ci": [
+      9.590288448333741,
+      10.28734803199768
+    ],
+    "sex_auc_ci": [
+      0.7131827461767002,
+      0.7544942816523529
+    ]
+  }
+}
