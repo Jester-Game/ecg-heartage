@@ -462,3 +462,71 @@ and the lead-I pipeline, so the marginal work is a download plus a survival anal
 Caveats to handle: 400 Hz with zero padding needs care when resampling to 100 Hz; mortality is
 recorded only on each patient's first exam; age range is 16 to 85 so no children; and the download
 is large enough that we should take 2 or 3 parts rather than all 18.
+
+## 2026-08-12 (late): CODE-15% full download, and a novelty correction
+
+### NOVELTY CORRECTION: the mortality question was already answered
+
+I proposed "does the single-lead age gap predict mortality" as the high-impact upgrade. It is
+already done, by the same paper we have been benchmarking against.
+
+Dias et al. 2023 (SBCAS/TechRxiv), contribution #3 verbatim: "Demonstration that our age and sex
+prediction models can serve as effective predictors of mortality for 12L ECGs and reduced lead
+ECGs." They report hazard ratios for every lead set including 1L (HR 2.65 overestimation, 0.64
+underestimation), on CODE-15%, the exact dataset I proposed downloading.
+
+Also claimed: PROPHECG-Age Single (npj Digital Medicine, Jan 2026) built ECG-age from REAL wearable
+single-lead patches, validated on two cohorts (MAE 10.01 and 11.88), and released model + weights.
+
+**What is still unclaimed:** Dias reduced LEADS on clean hospital signals. PROPHECG used
+medical-grade patches. Neither degraded the ANALOG FRONT END. The open question is therefore:
+
+  > How much analog front-end quality does a mortality-predictive ECG biomarker require?
+
+We have the only degradation simulator in this space, and now the outcome labels. Narrower than
+what I pitched, but real. Third time this project's claim has narrowed under checking; each time
+the science stayed valid and only the claim shrank.
+
+### Why we are taking all 46.3 GB, and why it is NOT for accuracy
+
+Natural experiment already in hand: Dias trained on the full CODE (~2M exams) and got 1-lead age
+r = 0.679. We trained on PTB-XL (17,201 records) and got r = 0.679. **100x the training data,
+identical single-lead correlation.** With our capacity sweep showing 17x more parameters also
+changes nothing, that is two independent lines saying the ceiling is the signal.
+
+Expected gain from 20x more training data: **age, essentially zero. Sex, maybe +0.03 AUC.**
+
+The real reason is that the survival analysis is powered by DEATHS (3.6% of subjects), not exams:
+
+| parts | exams | deaths | 95% CI on HR | detects HR dropping below |
+|---|---|---|---|---|
+| 2 | 40,000 | 926 | [1.57, 2.04] | 1.49 |
+| 6 | 120,000 | 2,780 | [1.66, 1.93] | 1.61 |
+| 18 | 360,000 | 8,341 | [1.71, 1.87] | 1.68 |
+
+2 parts resolves only a 17% collapse in HR; 18 parts resolves 6%. That is 2.7x finer on the one
+comparison the paper rests on. At the observed 2 MB/s the full pull is about 4 hours.
+
+### CODE-15% contents (from the verified exams.csv, 345,779 rows)
+
+- 233,770 patients; 233,647 rows carry a mortality label (first exam per patient)
+- 8,341 deaths (3.6%), median follow-up 3.5 yrs, max 7.7
+- age mean 50.7, range 17-100; male fraction 0.405; 39.4% normal ECGs
+- `nn_predicted_age` from Lima et al. is included: their 12-lead model scores MAE 8.53, r 0.832
+  on this data. Ours (lead I, PTB-XL-trained) is MAE 10.12, r 0.679. That is the honest gap
+  between 12 leads of hospital equipment and one lead, and it belongs in the paper.
+
+### DESIGN CONSTRAINT to respect later
+
+CODE-15% has two uses that CONFLICT, and mixing them would be a silent leak:
+  (a) EXTERNAL VALIDATION of the PTB-XL-trained model. Requires that we never train on it.
+  (b) TRAINING DATA for the mortality/degradation analysis. Requires its own patient-wise splits.
+Do both, but keep them strictly separate: report transfer using the existing PTB-XL checkpoints,
+and for (b) split CODE-15% by patient_id and never let a patient cross folds, same rule as PTB-XL.
+
+### Download safety
+
+`scripts/download_code15.sh`: writes only to data/code15/, MD5-verifies every file against the
+Zenodo manifest fetched 2026-08-12, moves mismatches to .corrupt rather than accepting them,
+skips already-verified files, resumes partials. Proven: exams.csv downloaded and verified clean,
+then correctly SKIPped on relaunch.
