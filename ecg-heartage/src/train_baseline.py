@@ -21,6 +21,7 @@ import platform
 import random
 import subprocess
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -69,13 +70,36 @@ def bootstrap_ci(fn, *arrays, n_boot: int = 1000, seed: int = 0, alpha: float = 
     rng = np.random.default_rng(seed)
     n = len(arrays[0])
     stats = np.empty(n_boot)
+    first_error: str | None = None
     for b in range(n_boot):
         idx = rng.integers(0, n, n)
         try:
             stats[b] = fn(*[a[idx] for a in arrays])
-        except ValueError:  # e.g. a resample that ends up single-class for AUC
+        except ValueError as exc:  # e.g. a resample that ends up single-class for AUC
             stats[b] = np.nan
-    stats = stats[~np.isnan(stats)]
+            if first_error is None:
+                first_error = str(exc)
+
+    # Count discards rather than dropping them silently. Two distinct things land here:
+    # a raised exception, and a metric that RETURNS NaN without raising. sklearn 1.8's
+    # roc_auc_score does the latter for a single-class resample, so catching only the
+    # exception would have missed the case this guard exists for.
+    keep = np.isfinite(stats)
+    n_discarded = int((~keep).sum())
+    stats = stats[keep]
+    if n_discarded == n_boot:
+        raise ValueError(
+            f"all {n_boot} bootstrap resamples were discarded; "
+            f"first error: {first_error or 'metric returned non-finite'}"
+        )
+    if n_discarded > 0.05 * n_boot:
+        warnings.warn(
+            f"bootstrap discarded {n_discarded}/{n_boot} resamples "
+            f"({100 * n_discarded / n_boot:.1f}%); the interval is computed from "
+            f"{len(stats)} samples. First error: {first_error or 'non-finite metric'}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     lo, hi = np.percentile(stats, [100 * alpha / 2, 100 * (1 - alpha / 2)])
     return float(lo), float(hi)
 

@@ -420,3 +420,45 @@ format the model expects.
   a cheap experiment, though it changes the device sampling requirement.
 - The targets in README were set from 12-lead literature. If they turn out to be unreachable from
   one lead, the honest move is to report that as a finding, not to quietly move the goalposts.
+
+## 2026-08-12: predict.py, bootstrap fix, and a much bigger finding about CODE-15%
+
+Built `src/predict.py`, the missing end-to-end path. One recording in, an honest readout out.
+Reports a percentile against same-age peers rather than a raw heart age, because the fitted slope
+of ~0.50 means a bare predicted age is substantially the population mean read back at the user.
+Method: gap = pred - chrono, expected = a*chrono + b fitted on VAL, residual = gap - expected,
+percentile = fraction of val residuals below it. Chronological age is an input, not a prediction.
+
+Verified working on held-out records, and it enforces the 1000-sample contract with an error that
+explains why the length is structural. `--demo` mode means it is testable with no hardware.
+
+Fixed the `bootstrap_ci` silent-swallow bug in `train_baseline.py` that the background task never
+completed. Same fix as `features.py` D7: count discards, warn above 5%, raise at 100%, and catch
+non-finite RETURNS as well as raised exceptions (sklearn 1.8 returns NaN rather than raising).
+
+### CODE-15% is open, and it has mortality data
+
+Checked Zenodo record 4916206. Openly downloadable, no request, no credentialing:
+
+- **345,779 exams from 233,770 patients** (PTB-XL is 21,799 from 18,869, so roughly 16x larger)
+- columns include `age`, `is_male`, `patient_id`, and critically **`death`** (true if the patient
+  died during follow-up) and **`timey`** (time to death, or follow-up time)
+- 12-lead at 400 Hz, 4096 samples, zero-padded; lead order starts with DI, which is our lead I
+- 46.3 GB total, but split across `exams_part{0..17}.zip`, so a partial download is viable
+- also ships `nn_predicted_age` from Lima et al., which is a useful cross-check
+
+**Why this matters more than external validation.** I previously said linking the age gap to an
+outcome was the real impact ceiling and would need weeks of CITI credentialing for MIMIC. That was
+wrong. The outcome data is sitting on Zenodo.
+
+This unlocks the question that actually makes the project matter:
+
+> **Does the age gap from a $17 single-lead device still predict mortality?**
+
+Lima et al. showed the 12-lead ECG-age gap predicts mortality. Nobody has asked whether that
+survives lead reduction AND cheap-hardware degradation. We already have the degradation simulator
+and the lead-I pipeline, so the marginal work is a download plus a survival analysis.
+
+Caveats to handle: 400 Hz with zero padding needs care when resampling to 100 Hz; mortality is
+recorded only on each patient's first exam; age range is 16 to 85 so no children; and the download
+is large enough that we should take 2 or 3 parts rather than all 18.
