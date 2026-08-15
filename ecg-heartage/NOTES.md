@@ -808,3 +808,62 @@ Our earlier "noise matters, bandwidth does not" must be restated: **high-frequen
 not matter; low-frequency response matters enormously.** For the build this means the AD8232's
 HIGH-PASS CORNER is the specification to care about, and paying for wider high-end bandwidth is
 wasted money. That is a sharper and more actionable statement than the original.
+
+## 2026-08-16 (evening): 3 seeds, and the redundancy explanation now TESTED
+
+### Rigor gap fixed
+The entire quality-floor table had been built on ONE seed, violating our own 3-seed rule. Retrained
+seeds 1 and 2. Standard deviations are tiny, so the table stands, but it should never have shipped
+at n=1.
+
+| target | mean | sd (3 seeds) |
+|---|---|---|
+| age MAE (yrs) | 10.61 | 0.06 |
+| age correlation | 0.730 | 0.001 |
+| sex | 0.815 | 0.002 |
+| 1st-deg AV block | 0.975 | 0.001 |
+| right BBB | 0.971 | 0.008 |
+| left BBB | 0.990 | 0.001 |
+| sinus bradycardia | 0.987 | 0.002 |
+| sinus tachycardia | 0.988 | 0.002 |
+| atrial fibrillation | 0.971 | 0.004 |
+
+### Redundancy explanation: 3/3 pre-specified predictions held
+
+The post-hoc story from the failed P-wave test is now tested directly. Built the two detection
+routes as SEPARATE interpretable classifiers: a rhythm route (R-peak timing features only, zero
+morphology) and a morphology route (median beat, which averages rhythm away). Trained on clean
+data, evaluated clean and through an 8 Hz high-pass.
+
+| target | route | clean | HP 8Hz | change |
+|---|---|---|---|---|
+| AF | rhythm | 0.870 | **0.939** | **-0.070 (IMPROVED)** |
+| AF | morphology | 0.918 | 0.766 | +0.151 |
+| 1dAVb | rhythm | **0.624** (useless) | 0.628 | -0.004 |
+| 1dAVb | morphology | 0.910 | 0.802 | +0.108 |
+| LBBB | rhythm | 0.856 | 0.570 | +0.286 |
+| LBBB | morphology | **0.986** | **0.939** | +0.047 |
+| SB | rhythm | **0.964** | 0.967 | -0.003 |
+| SB | morphology | 0.875 | 0.708 | +0.167 |
+
+Predictions stated in advance, all three held:
+1. AF rhythm route survives the filter (drop < 0.05): -0.070 PASS
+2. AF morphology hurt more than AF rhythm: +0.151 vs -0.070 PASS
+3. 1dAVb has no usable rhythm route: 0.624 vs AF's 0.870 PASS
+
+**This mechanically explains the whole quality-floor ordering.** AF survives because its rhythm
+route is strong and immune. 1dAVb collapses because its rhythm route is worthless, leaving it
+wholly dependent on morphology. LBBB survives because its morphology route is both strong and
+robust. SB survives because rate is unaffected by spectral filtering.
+
+### UNPLANNED FINDING, and the most actionable one yet
+
+**The AF rhythm route got 0.070 BETTER under the high-pass filter** (0.870 -> 0.939). That is
+physics, not noise: stripping sub-8 Hz content removes baseline wander, which makes R peaks easier
+to locate, which makes rhythm analysis more reliable.
+
+So filtering is not a uniform tax. **The optimal high-pass corner DEPENDS ON THE TARGET.**
+Aggressive filtering helps rhythm targets and hurts morphology targets. A single fixed filter is
+therefore a compromise. Design consequence: capture wide and apply TWO software filter settings to
+the same recording, one aggressive path for rhythm targets and one preserving low frequencies for
+age and conduction. That costs nothing in hardware and beats either single choice.
