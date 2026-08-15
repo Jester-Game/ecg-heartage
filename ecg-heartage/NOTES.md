@@ -665,3 +665,82 @@ Honest limits:
 
 Essentially identical to the 2-part pilot (r 0.608 -> 0.599), which is itself reassuring: the
 pilot was representative. Constant predictor on this cohort is MAE 17.10.
+
+## 2026-08-16: eight readouts, and the quality-floor design table
+
+Sid asked for an array of outputs rather than one heart age, and for on-device inference with the
+app optional. Both are now grounded.
+
+### On-device is confirmed feasible
+133,730 params = 522 KB float32, **130.6 KB int8**. ESP32-S3 has 512 KB SRAM, so the quantized
+model fits with room spare; ~0.5 s per reading at 240 MHz. No phone required, which matters for a
+demo. The app becomes history/tracking only.
+
+### Data ceiling: we already hold everything obtainable
+CODE-15% is the openly released 15% slice of CODE (~2M exams). We have all 18 parts. The other 85%
+requires written application to the Telehealth Network of Minas Gerais, non-commercial only,
+institutional affiliation, ~3 months review. **There is no more open data to get.**
+
+### Multi-target model (src/multitask.py)
+One shared trunk, 134,504 params, eight heads. Patient-wise splits on CODE-15%
+(train 105,849 / val 13,201 / test 13,111 exams from 92,246 patients, leakage asserted zero).
+pos_weight used because diagnoses sit at 1.6-2.4% prevalence.
+
+Test results on held-out patients: age MAE 10.62 r **0.729**, sex AUC **0.813**,
+1dAVb 0.976, RBBB 0.967, LBBB 0.989, SB 0.988, ST 0.987, AF 0.973.
+
+Both age r and sex AUC now exceed Dias et al.'s published single-lead numbers on this same
+dataset (0.679 and 0.800). **Do not read that as "more data helped."** Our earlier PTB-XL model
+transferred to CODE-15% at r 0.599; training in-domain gives 0.729. The gain is DOMAIN MATCH, not
+data volume, and the honest comparison to Dias is confounded by their test set being all of
+CODE-15% while ours is a 10% patient-held-out slice of it.
+
+### Confound check on the new targets
+Sinus brady/tachycardia are DEFINED by heart rate (<50, >100 bpm), so a high AUC there could be
+tautological. Tested against a hand-computed heart rate and RR variability on 14,707 records:
+
+| condition | HR alone | RR-sd alone | CNN | gain |
+|---|---|---|---|---|
+| RBBB | 0.503 | 0.595 | 0.967 | +0.372 |
+| AF | 0.586 | 0.598 | 0.973 | +0.375 |
+| 1dAVb | 0.637 | 0.532 | 0.976 | +0.339 |
+| LBBB | 0.681 | 0.530 | 0.989 | +0.308 |
+| SB | 0.775 | 0.741 | 0.988 | +0.213 |
+| ST | 0.832 | 0.607 | 0.987 | +0.155 |
+
+Conduction targets and AF: heart rate is near chance, so the network is doing real morphology.
+**Caveat to publish: for SB and ST the gain is smaller AND my peak detector is crude, so a good
+heart-rate algorithm would close much of that gap. Those two are partly definitional and must not
+be advertised as deep-learning wins.**
+
+### THE DESIGN TABLE (src/quality_floor.py), and a refuted hypothesis
+
+AUC through each simulated front end, same held-out patients in every arm:
+
+| target | family | clinical | good | typical | poor | loss |
+|---|---|---|---|---|---|---|
+| sinus bradycardia | rhythm | 0.988 | 0.989 | 0.987 | 0.974 | -0.014 |
+| left BBB | conduction | 0.989 | 0.991 | 0.984 | 0.975 | -0.014 |
+| sinus tachycardia | rhythm | 0.987 | 0.987 | 0.985 | 0.958 | -0.029 |
+| right BBB | conduction | 0.967 | 0.969 | 0.965 | 0.921 | -0.046 |
+| 1st-deg AV block | conduction | 0.976 | 0.973 | 0.961 | 0.896 | -0.079 |
+| atrial fibrillation | rhythm | 0.973 | 0.975 | 0.964 | 0.868 | -0.105 |
+| sex | morphology | 0.813 | 0.804 | 0.769 | 0.686 | -0.126 |
+| age (r) | morphology | 0.729 | 0.711 | 0.655 | 0.526 | -0.202 |
+
+**HYPOTHESIS REFUTED.** I predicted rhythm robust / conduction fragile. Measured: rhythm loses
+0.050 on average, conduction 0.046. Indistinguishable.
+
+**The real axis is P-wave dependence and grossness of the feature.** The two most fragile
+diagnoses are exactly the two requiring P-wave visibility: AF (diagnosed by ABSENT P waves,
+-0.105) and 1st-degree AV block (prolonged PR interval, needs the P wave to measure, -0.079). The
+P wave is ~0.1 mV, an order of magnitude below the QRS, so it is the first casualty of a noisy
+amplifier. Meanwhile LBBB barely moves (-0.014) because it presents as a grossly widened QRS.
+
+General principle the data supports: **gross pathology survives cheap hardware; subtle physiology
+does not.** Age is worst of all (-0.202) because it has no single dramatic feature, only
+distributed subtlety.
+
+Design consequence, which is the point of the whole paper: a $17 device can credibly screen for
+bundle branch block and rate abnormalities. It should NOT be trusted for AF or AV block without a
+better front end, and age estimation needs the best front end of all.
