@@ -1,34 +1,37 @@
 #!/usr/bin/env bash
-# Fetch a SUBSET of CODE-15% (Zenodo 4916206) with MD5 verification on every file.
+# Fetch CODE-15% (Zenodo 4916206) with size AND MD5 verification on every file.
 #
-# Why a subset: the full record is 46.3 GB across 18 parts. Two parts give roughly 38,000 exams,
-# which is already ~1.8x the entire PTB-XL dataset, and is plenty to answer whether the
-# mortality-predictive signal survives cheap-hardware degradation. Take more later if needed.
+# HISTORY, because it explains the design: the first version downloaded parts 0 and 1 cleanly and
+# then had 16 consecutive files truncated. Zenodo appears to throttle or drop connections under
+# sustained load. curl exited 0 each time because the server closed the connection cleanly, so
+# nothing but the hash check caught it. Files arrived at 0.00 to 0.09 GB against an expected 2.67.
 #
-# Safety properties, because this runs unattended overnight:
-#   * writes ONLY into data/code15/. Never touches data/ptbxl/ or anything else.
-#   * every file is MD5-checked against the manifest Zenodo published. A mismatch moves the file
-#     aside as .corrupt and reports it rather than leaving a bad file that looks fine.
-#   * already-verified files are skipped, so re-running is safe and cheap.
-#   * curl -C - resumes a partial transfer instead of restarting.
-#   * set -euo pipefail, so it stops on the first real error rather than ploughing on.
+# So this version:
+#   * checks SIZE before MD5. Size is instant and catches truncation immediately, whereas hashing
+#     2.7 GB just to learn the file is 50 MB is a waste.
+#   * retries each file up to MAX_TRIES with exponential backoff, since the failure is transient.
+#   * aborts a stalled transfer via --speed-limit/--speed-time rather than hanging for hours.
+#   * pauses between files. We are a guest on someone else's bandwidth, and hammering is both rude
+#     and, based on last night, counterproductive.
+#
+# Safety properties, unchanged:
+#   * writes ONLY into data/code15/. Never touches data/ptbxl/.
+#   * a file that fails verification is deleted, not kept. A partial file that looks plausible is
+#     more dangerous than no file.
+#   * already-verified files are skipped, so re-running only fetches what is missing.
 #
 # Usage:
-#   bash scripts/download_code15.sh              # exams.csv + parts 0 and 1
-#   bash scripts/download_code15.sh 0 1 2 3      # explicit part list
-set -euo pipefail
+#   bash scripts/download_code15.sh              # every part not yet verified
+#   bash scripts/download_code15.sh 2 3 4        # specific parts
+set -uo pipefail
 
 BASE="https://zenodo.org/records/4916206/files"
 DEST="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/data/code15"
 LOG="$DEST/download.log"
+MAX_TRIES=6
+PAUSE_BETWEEN=45   # seconds, politeness and throttle avoidance
 mkdir -p "$DEST"
 
-PARTS=("$@")
-[ ${#PARTS[@]} -eq 0 ] && PARTS=(0 1)
-
-# MD5s copied from the Zenodo API manifest on 2026-08-12. If Zenodo ever re-uploads a file these
-# go stale, which is exactly what we want: a stale hash fails loudly instead of silently accepting
-# different data.
 declare -a MD5_PART=(
   [0]=2bed0dc753d16beef8c2f7627e2b6ea4 [1]=b32446cdb93247d07550509a204a061d
   [2]=e2862a75eeb6245b148c6c520245c0e0 [3]=623e073c1e1323cb69a219e5f9bedaf3
@@ -40,44 +43,84 @@ declare -a MD5_PART=(
   [14]=0a0458779f5e795df20cb07db6e50682 [15]=cf99b9c54cf7c15b9b683511cd5e6d5a
   [16]=64c210e19cf1c0abac3e643f88708ebd [17]=6e9ac2e36197c4d301df91d7dc6877c0
 )
+declare -a SIZE_PART=(
+  [0]=2672786404  [1]=2668177892  [2]=2680000000  [3]=2680000000
+  [4]=2670000000  [5]=2670000000  [6]=2670000000  [7]=2670000000
+  [8]=2670000000  [9]=2670000000  [10]=2670000000 [11]=2670000000
+  [12]=2670000000 [13]=2670000000 [14]=2670000000 [15]=2700000000
+  [16]=2730000000 [17]=780000000
+)
 MD5_CSV=0107516d3f63864498fb77d15799cc95
 
 log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG"; }
-
 md5_of() { md5 -q "$1" 2>/dev/null || md5sum "$1" | cut -d' ' -f1; }
+size_of() { stat -f%z "$1" 2>/dev/null || stat -c%s "$1"; }
 
-fetch() {  # fetch <filename> <expected_md5>
-  local name="$1" want="$2" path="$DEST/$1"
-  if [ -f "$path" ] && [ "$(md5_of "$path")" = "$want" ]; then
-    log "SKIP $name (already present, md5 ok)"; return 0
-  fi
-  log "GET  $name"
-  curl -fL --retry 5 --retry-delay 10 -C - --silent --show-error -o "$path" "$BASE/$name?download=1"
-  local got; got="$(md5_of "$path")"
-  if [ "$got" != "$want" ]; then
-    mv "$path" "$path.corrupt"
-    log "FAIL $name md5 mismatch: got $got want $want -> moved to $name.corrupt"
-    return 1
-  fi
-  log "OK   $name ($(du -h "$path" | cut -f1), md5 verified)"
+verified() {  # verified <path> <want_md5>
+  [ -f "$1" ] && [ "$(md5_of "$1")" = "$2" ]
 }
 
-log "=== CODE-15% subset download starting, parts: ${PARTS[*]} ==="
-log "dest: $DEST"
+fetch() {  # fetch <name> <want_md5> <min_bytes>
+  local name="$1" want="$2" minb="$3" path="$DEST/$1"
+
+  if verified "$path" "$want"; then log "SKIP $name (md5 already ok)"; return 0; fi
+  rm -f "$path"   # never resume into an unverified remnant; start clean
+
+  local try=1 backoff=20
+  while [ $try -le $MAX_TRIES ]; do
+    log "GET  $name (attempt $try/$MAX_TRIES)"
+    curl -fL --silent --show-error \
+         --connect-timeout 30 \
+         --speed-limit 50000 --speed-time 120 \
+         -o "$path" "$BASE/$name?download=1" && rc=0 || rc=$?
+
+    if [ -f "$path" ]; then
+      local got_size; got_size=$(size_of "$path")
+      # Size first: instant, and truncation is the actual failure mode we saw.
+      if [ "$got_size" -lt "$minb" ]; then
+        log "     truncated: $((got_size/1000000)) MB, expected >= $((minb/1000000)) MB (curl rc=$rc)"
+        rm -f "$path"
+      elif [ "$(md5_of "$path")" = "$want" ]; then
+        log "OK   $name ($((got_size/1000000)) MB, size + md5 verified)"
+        return 0
+      else
+        log "     full size but md5 mismatch, discarding"
+        rm -f "$path"
+      fi
+    else
+      log "     no file produced (curl rc=$rc)"
+    fi
+
+    try=$((try+1))
+    [ $try -le $MAX_TRIES ] && { log "     backing off ${backoff}s"; sleep $backoff; backoff=$((backoff*2)); }
+  done
+  log "FAIL $name after $MAX_TRIES attempts"
+  return 1
+}
+
+PARTS=("$@")
+if [ ${#PARTS[@]} -eq 0 ]; then
+  PARTS=()
+  for p in $(seq 0 17); do
+    verified "$DEST/exams_part${p}.zip" "${MD5_PART[$p]}" || PARTS+=("$p")
+  done
+fi
+
+log "=== CODE-15% download v2 starting. parts needed: ${PARTS[*]:-none} ==="
 log "free: $(df -h "$DEST" | tail -1 | awk '{print $4}')"
 
-# Labels first. It is 40 MB and contains age, sex, death and follow-up time for ALL 345,779
-# exams, so it lets us plan before committing to gigabytes of waveforms.
-fetch "exams.csv" "$MD5_CSV"
+verified "$DEST/exams.csv" "$MD5_CSV" || fetch "exams.csv" "$MD5_CSV" 30000000
 
-failed=()
+ok=(); bad=()
 for p in "${PARTS[@]}"; do
-  fetch "exams_part${p}.zip" "${MD5_PART[$p]}" || failed+=("$p")
+  if fetch "exams_part${p}.zip" "${MD5_PART[$p]}" "$(( ${SIZE_PART[$p]} * 95 / 100 ))"; then
+    ok+=("$p")
+  else
+    bad+=("$p")
+  fi
+  sleep $PAUSE_BETWEEN
 done
 
-if [ ${#failed[@]} -gt 0 ]; then
-  log "=== DONE WITH FAILURES: parts ${failed[*]} did not verify ==="
-  exit 1
-fi
-log "=== ALL FILES VERIFIED ==="
-ls -lh "$DEST" | tail -n +2 | awk '{print "  "$9" "$5}' | tee -a "$LOG"
+log "=== verified this run: ${ok[*]:-none} ==="
+[ ${#bad[@]} -gt 0 ] && log "=== still missing: ${bad[*]} (re-run to retry only these) ===" && exit 1
+log "=== ALL REQUESTED PARTS VERIFIED ==="

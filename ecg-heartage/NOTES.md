@@ -530,3 +530,85 @@ and for (b) split CODE-15% by patient_id and never let a patient cross folds, sa
 Zenodo manifest fetched 2026-08-12, moves mismatches to .corrupt rather than accepting them,
 skips already-verified files, resumes partials. Proven: exams.csv downloaded and verified clean,
 then correctly SKIPped on relaunch.
+
+## 2026-08-13: CODE-15% external validation + the mortality/degradation experiment
+
+### Download reality
+
+Overnight run: parts 0 and 1 verified clean, parts 2-17 all TRUNCATED (0.00 to 0.09 GB against
+2.67 GB expected). Not corruption: part2 had a valid ZIP header containing exams_part2.hdf5, and
+Zenodo's manifest was unchanged. Cause is throttling or dropped connections under sustained load;
+curl exited 0 each time because the server closed cleanly. **Only the MD5 check caught it**, which
+is the entire reason it was there. Rewrote the script: size check before MD5 (instant, and
+truncation is the real failure mode), 6 retries with exponential backoff, stall detection via
+--speed-limit, 45 s pause between files, and never resume into an unverified remnant.
+
+### Loader: only 37% of CODE-15% is usable, and here is why
+
+`src/code15_loader.py`. Measured span distribution, not assumed:
+
+| span | share |
+|---|---|
+| 7-10 s (mostly exactly 2934 samples = 7.33 s) | 61.7% |
+| full 4096 samples (10.24 s) | 36.5% |
+| under 7 s or all-zero | 1.4% |
+
+Our contract is 1000 samples at 100 Hz = 10 s. A 7.3 s record yields 733. It cannot be stretched
+(falsifies heart rate) or padded (fabricates input the model never saw), so those records are
+REJECTED. 15,122 kept of 40,002.
+
+Selection-bias check on the kept subset (this is the part that could have invalidated everything):
+age 52.47 vs 53.16 dropped, p=0.19 NOT biased; male fraction 0.416 vs 0.380, p=0.006 marginal;
+normal ECG 0.429 vs 0.369, **+6 pp mild bias**; and the reference 12-lead model predicts the kept
+subset **+2.7 yrs older** despite it being slightly younger in reality. Report all of this.
+
+Other observed facts: 20,001 records per part (not 20,000), lead 0 is DI, and records carry large
+DC offsets (one ranged 3.2 to 6.0 mV) so per-record z-scoring is mandatory rather than cosmetic.
+
+### External validation: the model transfers, with a real gap
+
+PTB-XL-trained checkpoints run forward on CODE-15%, nothing refitted.
+
+| | PTB-XL test | CODE-15% | 12-lead reference, same records |
+|---|---|---|---|
+| age MAE | 10.12 | **12.86 +- 0.23** | 8.64 |
+| age r | 0.679 | **0.608 +- 0.020** | 0.842 |
+| sex AUC | 0.765 | **0.728 +- 0.003** | - |
+
+Correlation retains 90% crossing from a European hospital cohort to Brazilian telehealth with zero
+fine-tuning, and still beats this cohort's constant predictor (17.17) by a wide margin. Honest
+evidence the model learned physiology rather than PTB-XL artifacts.
+
+### THE EXPERIMENT: does the mortality signal survive a cheap front end?
+
+10,538 records with usable follow-up, 398 deaths (3.8%), median follow-up 3.3 yrs. Cox adjusted
+for age and sex, Lima's +/-8 yr threshold fixed in advance, same patients in every arm so the
+comparison is paired.
+
+**A confound I caught and had to fix.** Degradation does not merely add noise, it BIASES the model
+toward predicting older: mean gap moves +3.85 -> +10.56 -> +21.65 across presets. With a fixed +8
+threshold the "over" group inflates from 4,020 to 7,788 of 10,538, and a group holding 74% of the
+cohort is forced toward HR 1 by construction. Uncentred, the poor arm read HR 1.17 (p=0.37) and I
+would have written "cheap hardware destroys the mortality signal." That would have been wrong.
+Centring the gap within each condition (which a deployed device would do anyway) isolates
+information loss from calibration shift:
+
+| front end | mean gap | HR (gap > +8y) | HR (gap < -8y) |
+|---|---|---|---|
+| clinical | +3.85 | **2.47 [1.69, 3.61]** p=3e-06 | 0.75 [0.59, 0.97] |
+| ad8232_good | +2.29 | **2.63 [1.76, 3.92]** p=2e-06 | 0.61 [0.47, 0.80] |
+| ad8232_typical | +10.56 | **1.90 [1.22, 2.96]** p=0.005 | 0.74 [0.55, 1.01] |
+| ad8232_poor | +21.65 | 1.43 [0.86, 2.38] **p=0.16** | 0.68 [0.46, 1.02] |
+
+**Finding: the mortality signal survives good and typical cheap-front-end degradation and is lost
+at poor quality.** The clean arm also REPLICATES Lima et al.: their 12-lead protective HR is 0.78,
+ours is 0.75.
+
+Two honest limits:
+1. With 398 deaths the CIs overlap heavily. clinical [1.69,3.61] vs poor [0.86,2.38] are NOT
+   significantly different from each other. We can say each of clinical/good/typical is
+   individually significant and poor is not. Separating the conditions needs the full download.
+2. ad8232_good (2.63) reading above clinical (2.47) is within noise and must not be over-read.
+
+Separate deployment finding worth its own line: a cheap front end makes the model predict everyone
+up to 22 years older. Ship that uncalibrated and every user is told their heart is ancient.
