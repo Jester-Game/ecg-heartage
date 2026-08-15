@@ -744,3 +744,67 @@ distributed subtlety.
 Design consequence, which is the point of the whole paper: a $17 device can credibly screen for
 bundle branch block and rate abnormalities. It should NOT be trusted for AF or AV block without a
 better front end, and age estimation needs the best front end of all.
+
+## 2026-08-16 (later): paired mortality test, and the P-wave hypothesis fails its own bar
+
+### U-Net: wrong tool for this task, right tool for one side quest
+U-Net is an encoder-decoder for DENSE per-sample output. Our heads emit one number per record, so
+a U-Net decoder would be built and then discarded. The legitimate use is ECG DELINEATION (labelling
+every sample P / QRS / T), which would let us MEASURE P-wave detectability collapsing with front-end
+quality instead of inferring it. Needs delineation labels; PTB-XL and CODE-15% have none, LUDB
+(PhysioNet, 200 records) does. Real side quest, not free.
+
+### Plan correction before running it
+I had proposed extending the mortality analysis to the multi-target model. That would have been a
+mistake: that model trained on CODE-15% patients, so it could only be evaluated on the 13,111
+held-out exams, dropping us from 3,066 deaths to roughly 300. The PTB-XL model stays because it is
+fully external and keeps the power. Different models, different jobs.
+
+### PART 1: the paired test delivers the claim the CIs could not
+
+Bootstrap over PATIENTS (300 resamples), recomputing the DIFFERENCE in log hazard ratio, which
+cancels the variance shared between arms:
+
+| comparison | HR ratio vs clean | 95% CI | differs? |
+|---|---|---|---|
+| clinical vs ad8232_typical | 1.11 | [0.95, 1.29] | no |
+| clinical vs ad8232_poor | **1.38** | **[1.16, 1.69]** | **YES** |
+
+So we can now state: **a poor front end significantly weakens the mortality signal; a typical one
+does not measurably.** Previously we could only say each arm was individually significant. This is
+the correct instrument because the arms share patients, and independent CIs were needlessly
+conservative.
+
+### PART 2: P-wave hypothesis, directionally right, fails the pre-specified bar
+
+Pre-specified: P-dependent targets should lose >2x what QRS-dependent targets lose under an 8 Hz
+high-pass (which strips the ~0.5-10 Hz P band while leaving QRS at 8-40 Hz).
+Measured: P-dependent (AF, 1dAVb) -0.233, QRS-dependent (LBBB, RBBB) -0.147. **Ratio 1.6x.
+NOT SUPPORTED at the bar I set.** Recording the failure rather than moving the bar.
+
+| target | HP 8Hz (kills P) | LP 20Hz (kills QRS detail) |
+|---|---|---|
+| 1st-deg AV block | **-0.334** | -0.006 |
+| sex | -0.228 | -0.024 |
+| left BBB | -0.173 | -0.002 |
+| atrial fibrillation | -0.131 | -0.004 |
+| right BBB | -0.121 | -0.014 |
+| sinus bradycardia | -0.009 | -0.002 |
+| sinus tachycardia | +0.002 | 0.000 |
+
+**Why AF broke the pattern: REDUNDANCY.** AF is detectable two independent ways, absent P waves AND
+irregular RR intervals. Strip the P wave and the rhythm route survives, so AF only loses 0.131.
+1st-degree AV block has a single route (P-to-QRS timing) and collapses by 0.334, the largest loss
+on the board. Robustness tracks the NUMBER OF INDEPENDENT DETECTION ROUTES, not merely which
+waveform component is involved. **This explanation is post-hoc and needs its own test before it
+appears in a paper as anything stronger than a hypothesis.**
+
+### The engineering finding, which qualifies our earlier claim
+
+Compare the two columns. Removing everything ABOVE 20 Hz costs at most 0.024 AUC. Removing
+everything BELOW 8 Hz costs up to 0.334.
+
+Our earlier "noise matters, bandwidth does not" must be restated: **high-frequency bandwidth does
+not matter; low-frequency response matters enormously.** For the build this means the AD8232's
+HIGH-PASS CORNER is the specification to care about, and paying for wider high-end bandwidth is
+wasted money. That is a sharper and more actionable statement than the original.
