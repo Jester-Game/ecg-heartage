@@ -612,3 +612,56 @@ Two honest limits:
 
 Separate deployment finding worth its own line: a cheap front end makes the model predict everyone
 up to 22 years older. Ship that uncalibrated and every user is told their heart is ancient.
+
+## 2026-08-15: FULL-SCALE RESULTS, and a correction to the 398-death conclusion
+
+All 18 CODE-15% parts downloaded and verified overnight (the v2 retry/backoff script worked).
+Loader rebuilt at full scale: **132,161 records kept of 345,797 (38.2%), 92,246 patients,
+87,413 with usable follow-up, 3,066 deaths.** That is 7.7x the events of the pilot run.
+
+### CORRECTION: "the signal is lost at poor quality" was an artifact of low power
+
+On 398 deaths, ad8232_poor gave HR 1.43 [0.86, 2.38], p=0.16, and I reported that the mortality
+signal is destroyed by poor front-end quality. With 3,066 deaths it is **HR 1.46 [1.19, 1.77],
+p=2.0e-04**. The point estimate barely moved; the confidence interval shrank and crossed into
+significance. The earlier conclusion was underpowered, not wrong-signed, but it was still a
+conclusion I should not have drawn.
+
+### The actual finding, at full power
+
+87,413 records, 3,066 deaths, Cox adjusted for age and sex, gap centred within condition,
+same patients in every arm so the comparison is paired.
+
+| front end | mean gap | HR (gap > +8y) | HR (gap < -8y) |
+|---|---|---|---|
+| clinical | +4.19 | **1.99 [1.72, 2.31]** p=1.7e-19 | 0.64 [0.58, 0.70] |
+| ad8232_good | +2.57 | **2.03 [1.73, 2.38]** p=2.9e-18 | 0.63 [0.57, 0.69] |
+| ad8232_typical | +10.84 | **1.80 [1.51, 2.13]** p=3.3e-11 | 0.65 [0.58, 0.72] |
+| ad8232_poor | +21.85 | **1.46 [1.19, 1.77]** p=2.0e-04 | 0.81 [0.70, 0.94] |
+
+**The mortality signal survives every level of cheap-front-end degradation we simulated.** It
+degrades gracefully (1.99 -> 2.03 -> 1.80 -> 1.46) rather than collapsing. All four conditions are
+individually significant.
+
+Reference: Lima et al. 12-lead on full CODE-15% gives HR 1.79 [1.69, 1.90] over and 0.78
+[0.74, 0.83] under. Our clean single-lead arm gives 1.99 [1.72, 2.31], CI overlapping theirs, and
+a STRONGER protective direction (0.64 vs 0.78).
+
+Honest limits:
+1. Comparing overlapping CIs across conditions is conservative because the arms are PAIRED (same
+   patients). clinical [1.72,2.31] vs poor [1.19,1.77] barely overlap; clinical vs typical clearly
+   do. A formal paired test of the difference would be more powerful and has NOT been run.
+   Do not claim conditions differ from each other on the strength of these CIs alone.
+2. The +8 year threshold is Lima's, fixed in advance. Good practice, but it means the "over" group
+   is 30-36% of the cohort rather than a tail.
+
+### External validation at full scale
+
+| | PTB-XL test | CODE-15% (132,161 records) | 12-lead reference, same records |
+|---|---|---|---|
+| age MAE | 10.12 | 12.96 +- 0.27 | 8.62 |
+| age r | 0.679 | 0.599 +- 0.021 | 0.842 |
+| sex AUC | 0.765 | 0.730 +- 0.004 | - |
+
+Essentially identical to the 2-part pilot (r 0.608 -> 0.599), which is itself reassuring: the
+pilot was representative. Constant predictor on this cohort is MAE 17.10.
