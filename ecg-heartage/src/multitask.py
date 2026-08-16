@@ -60,9 +60,14 @@ class MultiHeadECG(nn.Module):
     constraint, and a device-deployable footprint matters more than a fraction of a point of AUC.
     """
 
-    def __init__(self, n_binary: int, width: int = 32, dropout: float = 0.3):
+    def __init__(self, n_binary: int, width: int = 32, dropout: float = 0.3,
+                 use_sex_input: bool = False):
         super().__init__()
         w = width
+        # When the user states their sex, the age head can condition on it. ECG morphology
+        # genuinely differs by sex (QT duration, QRS amplitude, T-wave shape), so a model that
+        # knows sex no longer has to infer it before using it.
+        self.use_sex_input = use_sex_input
 
         def blk(ci, co, k, s=1):
             return nn.Sequential(
@@ -78,12 +83,17 @@ class MultiHeadECG(nn.Module):
         )
         self.pool = nn.AdaptiveAvgPool1d(1)
         self.drop = nn.Dropout(dropout)
-        self.age = nn.Linear(w * 4, 1)
+        self.age = nn.Linear(w * 4 + (1 if use_sex_input else 0), 1)
         self.bin = nn.Linear(w * 4, n_binary)
 
-    def forward(self, x):
+    def forward(self, x, sex=None):
         h = self.drop(self.pool(self.trunk(x)).squeeze(-1))
-        return self.age(h).squeeze(-1), self.bin(h)
+        hb = self.bin(h)
+        if self.use_sex_input:
+            if sex is None:
+                raise ValueError("model built with use_sex_input=True but no sex passed")
+            h = torch.cat([h, sex.unsqueeze(1)], dim=1)
+        return self.age(h).squeeze(-1), hb
 
 
 def load() -> dict:
@@ -113,7 +123,8 @@ def evaluate(model, loader, dev):
     A_t, A_p, Y_t, Y_p = [], [], [], []
     with torch.no_grad():
         for x, a, y in loader:
-            pa, pb = model(x.to(dev))
+            pa, pb = (model(x.to(dev), y[:, 0].to(dev)) if model.use_sex_input
+                      else model(x.to(dev)))
             A_t.append(a.numpy()); A_p.append(pa.float().cpu().numpy())
             Y_t.append(y.numpy()); Y_p.append(torch.sigmoid(pb).float().cpu().numpy())
     at, ap = np.concatenate(A_t), np.concatenate(A_p)
@@ -131,6 +142,8 @@ def main() -> None:
     ap_.add_argument("--lr", type=float, default=3e-3)
     ap_.add_argument("--seed", type=int, default=0)
     ap_.add_argument("--tag", default="mt")
+    ap_.add_argument("--use-sex-input", action="store_true",
+                     help="condition the age head on stated sex (simulates the user telling us)")
     ap_.add_argument("--degrade", default="",
                      help='JSON applied to ALL splits, e.g. \'{"highpass_hz":8.0}\'. '
                           'Used to train a filter-matched model: applying a filter only at test '
@@ -170,7 +183,7 @@ def main() -> None:
     dl_va, dl_te = DataLoader(ds(va), batch_size=512), DataLoader(ds(te), batch_size=512)
 
     dev = pick_device()
-    model = MultiHeadECG(len(BINARY)).to(dev)
+    model = MultiHeadECG(len(BINARY), use_sex_input=args.use_sex_input).to(dev)
     n_par = sum(p.numel() for p in model.parameters())
     print(f"  device {dev}, params {n_par:,}\n")
 
@@ -185,7 +198,7 @@ def main() -> None:
         model.train(True)
         for x, a, y in dl_tr:
             x, a, y = x.to(dev), a.to(dev), y.to(dev)
-            pa, pb = model(x)
+            pa, pb = (model(x, y[:, 0]) if model.use_sex_input else model(x))
             # age normalised by its own std so it is dimensionless, binary tasks averaged so
             # adding a seventh head does not quietly drown the age term.
             loss = l1(pa, a) / age_std + bce(pb, y)

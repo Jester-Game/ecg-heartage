@@ -916,3 +916,91 @@ The transformer job never started overnight: its wait loop was `pgrep -f "multit
 loop's OWN command line contains that string, so it matched itself and waited forever. Same class
 of self-matching bug as the earlier `grep -c` counting shell wrappers. When polling for a process,
 make sure the poller cannot match itself.
+
+## 2026-08-16 (close): the presentation layer, and three more negative results
+
+Sid asked what changes if the user states their sex, and how outputs should read for laymen versus
+doctors. All three questions got measured rather than argued.
+
+### 1. Stated sex does NOT help the model
+
+Trained a sex-conditioned age head (`--use-sex-input`, sex concatenated to the pooled features
+before the age head), 3 seeds, patient-wise splits.
+
+| metric | model infers sex | user states sex | gain |
+|---|---|---|---|
+| age error (yrs) | 10.61 +- 0.06 | 10.50 +- 0.02 | +0.11 |
+| age correlation | 0.730 +- 0.001 | 0.736 +- 0.001 | +0.005 |
+
+0.11 yrs against a 0.5 yr claim threshold. **Inside noise, not claimable.** The model already
+extracts whatever sex information it needs from the waveform, which is consistent with the
+information-ceiling result.
+
+### 2. Sex disagreement as a quality flag: real but too weak to use
+
+Idea: if the device confidently disagrees with the stated sex, the recording is probably bad
+(reversed leads, poor contact). Tested on 13,111 held-out records:
+
+| group | n | age MAE |
+|---|---|---|
+| device agrees with stated sex | 9,649 | 10.43 |
+| device disagrees | 3,462 | 11.16 (+0.73) |
+| CONFIDENT disagreement (p>0.85) | 232 | 11.64 |
+| confident agreement | 2,604 | 10.08 (penalty +1.56) |
+
+Enrichment of disagreement among the worst 10% of predictions: **1.13x**. Directionally real,
+far too weak to gate on. Could be one input among several; must not be sold as a self-check.
+
+### 3. THE PPV RESULT, which should reframe the whole product
+
+AUC is what ML reports. PPV is what a clinician asks. At a 95%-sensitivity screening operating
+point, per 1,000 people screened:
+
+| condition | AUC | prev | PPV | flagged | real | false alarms |
+|---|---|---|---|---|---|---|
+| sinus tachycardia | 0.987 | 1.9% | 52.2% | 34 | 18.0 | 16 |
+| left BBB | 0.990 | 1.8% | 46.2% | 38 | 17.4 | 20 |
+| sinus bradycardia | 0.988 | 1.8% | 36.2% | 46 | 16.7 | 29 |
+| atrial fibrillation | 0.971 | 1.9% | **16.2%** | 109 | 17.7 | **91** |
+| 1st-deg AV block | 0.976 | 1.4% | 15.1% | 90 | 13.6 | 76 |
+| right BBB | 0.971 | 2.2% | **10.8%** | 193 | 20.9 | **172** |
+
+**Five of six AF alarms would be false.** Not a model failure, just 2% prevalence.
+
+**But NPV is 99.9% for every condition.** So the device is excellent at ruling OUT and mediocre at
+ruling IN. That inverts the product framing:
+
+  NOT "this device detects atrial fibrillation"
+  BUT "this device tells you when you almost certainly do not need to worry, and when you should
+      get a proper ECG"
+
+A rule-out instrument. More truthful and far more defensible in front of a cardiologist.
+
+### Presentation design that follows from the numbers
+
+**The eight readouts are two different kinds of thing and must not share a layout.**
+- FINDINGS (6 diagnoses) are events: binary, actionable, "go get checked".
+- TREND (age gap) is a line: meaningless as one reading, meaningful over months.
+
+**Device screen: three states, not eight numbers.**
+1. Nothing found (trustworthy, NPV 99.9%)
+2. Worth checking (never "you have AF"; "features a proper ECG should look at")
+3. Poor recording, try again (driven by signal quality, not findings)
+
+**Never display a raw heart age** (slope 0.497). Display a percentile against same-age AND
+**same-sex** peers. This is where stated sex genuinely matters: not for the model, for the
+normative reference distribution.
+
+**Doctor-facing readout needs:** the actual waveform (they will not trust a number without the
+trace), standard intervals they recognise (HR, PR, QRS), probabilities not binary calls, an
+explicit signal-quality indicator, and a stated operating point so the trade-off is visible.
+
+### Bug caught mid-analysis
+The glob `mt_s*.json` silently matched `mt_sexin_s*.json`, so the "baseline" arm pooled the very
+runs it was being compared against (n=6 instead of 3). Caught because the seed count looked wrong.
+Use `re.fullmatch` for tag comparisons, not shell globs.
+
+### Standing conclusion after today
+Sex input, sex-as-QC, dual filters, transformers, bigger CNNs, residual nets, 500 Hz sampling:
+all tested, all negative or inside noise. **The modelling side is at its ceiling. Every remaining
+gain is in the presentation layer and the hardware.**
