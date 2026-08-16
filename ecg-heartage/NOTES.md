@@ -1004,3 +1004,33 @@ Use `re.fullmatch` for tag comparisons, not shell globs.
 Sex input, sex-as-QC, dual filters, transformers, bigger CNNs, residual nets, 500 Hz sampling:
 all tested, all negative or inside noise. **The modelling side is at its ceiling. Every remaining
 gain is in the presentation layer and the hardware.**
+
+### DESIGN DECISION (Sid, 08-16): sex is an INPUT, not an output
+
+Rationale, and it is the right principle: never infer what the user reliably knows. Predicting it
+only adds a way to be wrong.
+
+The clean line this draws through the whole design:
+  **Age is PREDICTED because the gap between predicted and stated age IS the biomarker.**
+  **Sex is INPUT because sex is not a biomarker, it is a covariate.**
+
+Consistent with measurement: the sex-conditioned model was marginally the better one
+(10.50 vs 10.61 yrs), so taking sex as input costs nothing.
+
+Implementation consequences:
+1. Ship `--use-sex-input`. Stated sex feeds the age head.
+2. **Stated sex drives the percentile reference**, which is the place it genuinely matters:
+   normative ECG differs by sex, so the comparison must be same-age AND same-sex.
+3. **Keep the sex head computing but never display it.** It costs one linear layer. Its only job
+   becomes one input to a composite signal-quality score, alongside leads-off detection, signal
+   variance and R-peak-count plausibility. On its own it is far too weak (1.13x enrichment), but
+   a weak free signal is worth having inside a composite.
+4. Do NOT delete the sex head from training. It is a multi-task regulariser and the measured
+   benefit of conditioning was computed WITH it present. Removing it is a separate experiment
+   nobody has run.
+
+Edge case to handle honestly rather than over-engineer: a wrong or ambiguous sex entry sends the
+percentile to the wrong reference distribution. For transgender users the medically correct
+reference is genuinely unsettled, since ECG norms track hormonal and anatomical factors rather
+than recorded sex. The device should let the field be changed and should say which reference it
+used, rather than pretending the question does not exist.
