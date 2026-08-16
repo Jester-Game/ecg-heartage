@@ -131,10 +131,19 @@ def main() -> None:
     ap_.add_argument("--lr", type=float, default=3e-3)
     ap_.add_argument("--seed", type=int, default=0)
     ap_.add_argument("--tag", default="mt")
+    ap_.add_argument("--degrade", default="",
+                     help='JSON applied to ALL splits, e.g. \'{"highpass_hz":8.0}\'. '
+                          'Used to train a filter-matched model: applying a filter only at test '
+                          'time is a distribution shift, not a fair test of the filter.')
     args = ap_.parse_args()
 
     set_seed(args.seed)
     d = load()
+    if args.degrade:
+        from degrade import degrade_batch
+        cfg = json.loads(args.degrade)
+        print(f"training on degraded input: {cfg}")
+        d["X"] = degrade_batch(d["X"], fs=100, seed=args.seed, **cfg)
     tr, va, te = patient_split(d["pid"], seed=args.seed)
     print(f"patients {len(np.unique(d['pid'])):,} | exams train {tr.sum():,} "
           f"val {va.sum():,} test {te.sum():,}")

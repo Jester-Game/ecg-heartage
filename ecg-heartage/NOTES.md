@@ -867,3 +867,52 @@ Aggressive filtering helps rhythm targets and hurts morphology targets. A single
 therefore a compromise. Design consequence: capture wide and apply TWO software filter settings to
 the same recording, one aggressive path for rhythm targets and one preserving low frequencies for
 age and conduction. That costs nothing in hardware and beats either single choice.
+
+## 2026-08-16 (night): two proposals refuted, transformer question closed
+
+### DUAL-FILTER PATH: REFUTED. My design recommendation was wrong.
+
+Last session I proposed capturing wide and applying two software filter paths, based on the
+hand-built rhythm classifier improving +0.070 under an 8 Hz high-pass. Tested properly by TRAINING
+filter-matched models (applying a filter only at test time is a distribution shift, not a fair
+test), 3 seeds each, each evaluated on its own filter:
+
+| family | mean gain from training on filtered input |
+|---|---|
+| rhythm | +0.0021 |
+| conduction | +0.0009 |
+| morphology | **-0.0183** |
+
+Best single filter, mean AUC over 7 targets: 0.9568. Dual routing: 0.9584. **Gain +0.0015.**
+
+**Why I was wrong:** the hand-built classifier gained from pre-filtering because it is a FIXED
+algorithm whose R-peak detector was confused by baseline wander. A CNN's first conv layer can
+LEARN whatever filtering helps, so it gains nothing. Generalising from a hand-engineered pipeline
+to a learned one was the error.
+
+Silver lining: the device gets SIMPLER, not more complex. One capture path, no dual filtering, no
+extra firmware.
+
+### TRANSFORMER: question closed, does not help
+
+PTB-XL val, 3 seeds each:
+
+| model | params | age MAE | sex AUC | age r | sec/run |
+|---|---|---|---|---|---|
+| CNN (ecgnet) | 133,730 | **9.81 +- 0.07** | **0.7512 +- 0.0038** | 0.682 | 29 |
+| ResNet1D | 2,229,146 | 10.02 +- 0.08 | 0.7469 +- 0.0096 | 0.673 | 152 |
+| Transformer | 243,810 | 9.95 +- 0.02 | 0.7350 +- 0.0046 | 0.670 | 113 |
+
+Transformer is 0.14 yrs worse on age (inside the 0.5 threshold, so no difference) and 0.016 AUC
+worse on sex (just outside the 0.014 threshold, so marginally worse), at 4x the training time.
+
+**Three architectures now land in the same place. That is a fourth independent line of evidence
+for the information ceiling**, alongside the capacity sweep, the Dias data comparison, and
+degradation robustness. The "did you try a transformer" review question is now answered with
+evidence rather than assertion.
+
+### Bug worth remembering
+The transformer job never started overnight: its wait loop was `pgrep -f "multitask.py"`, and the
+loop's OWN command line contains that string, so it matched itself and waited forever. Same class
+of self-matching bug as the earlier `grep -c` counting shell wrappers. When polling for a process,
+make sure the poller cannot match itself.

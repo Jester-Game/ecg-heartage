@@ -108,6 +108,48 @@ class ECGResNet(nn.Module):
         return self.age_head(h).squeeze(-1), self.sex_head(h).squeeze(-1)
 
 
+class ECGTransformer(nn.Module):
+    """Convolutional tokenizer plus a small transformer encoder.
+
+    Included to close a question rather than to win it. Four independent lines of evidence say we
+    are at an information ceiling: a 17x larger CNN changed nothing, a residual net did slightly
+    worse, Dias trained on 100x more data for the same single-lead correlation, and degradation
+    barely moved the result. Attention is unlikely to break that, but "did you try a transformer"
+    is the most predictable review question in machine learning, and answering it costs one run.
+
+    A raw 1000-sample sequence is far too long for self-attention, so a strided conv stack
+    tokenizes it down to ~62 tokens first, which is also how most published ECG transformers
+    handle the length problem.
+    """
+
+    def __init__(self, width: int = 64, depth: int = 4, heads: int = 4, dropout: float = 0.2):
+        super().__init__()
+        w = width
+        self.tok = nn.Sequential(
+            nn.Conv1d(1, w // 2, 15, stride=2, padding=7, bias=False),
+            nn.BatchNorm1d(w // 2), nn.GELU(),
+            nn.Conv1d(w // 2, w, 7, stride=2, padding=3, bias=False),
+            nn.BatchNorm1d(w), nn.GELU(),
+            nn.Conv1d(w, w, 5, stride=2, padding=2, bias=False),
+            nn.BatchNorm1d(w), nn.GELU(),
+        )  # 1000 -> 125 tokens of width w
+        self.pos = nn.Parameter(torch.randn(1, 125, w) * 0.02)
+        layer = nn.TransformerEncoderLayer(
+            d_model=w, nhead=heads, dim_feedforward=w * 4, dropout=dropout,
+            batch_first=True, norm_first=True, activation="gelu")
+        self.enc = nn.TransformerEncoder(layer, num_layers=depth)
+        self.norm = nn.LayerNorm(w)
+        self.drop = nn.Dropout(dropout)
+        self.age_head = nn.Linear(w, 1)
+        self.sex_head = nn.Linear(w, 1)
+
+    def forward(self, x):
+        h = self.tok(x).transpose(1, 2)          # (B, T, C)
+        h = self.enc(h + self.pos[:, : h.size(1)])
+        h = self.drop(self.norm(h).mean(dim=1))  # mean-pool over tokens
+        return self.age_head(h).squeeze(-1), self.sex_head(h).squeeze(-1)
+
+
 def build(arch: str, width: int = 32, **kw) -> nn.Module:
     if arch == "ecgnet":
         return ECGNet(width=width)
@@ -115,10 +157,12 @@ def build(arch: str, width: int = 32, **kw) -> nn.Module:
         return ECGResNet(width=width, **kw)
     if arch == "resnet_deep":
         return ECGResNet(width=width, blocks=(3, 4, 6, 3), **kw)
+    if arch == "transformer":
+        return ECGTransformer(width=max(width * 2, 64), **kw)
     raise ValueError(f"unknown arch {arch!r}; choose from {list(ARCHITECTURES)}")
 
 
-ARCHITECTURES = ("ecgnet", "resnet", "resnet_deep")
+ARCHITECTURES = ("ecgnet", "resnet", "resnet_deep", "transformer")
 
 
 if __name__ == "__main__":
