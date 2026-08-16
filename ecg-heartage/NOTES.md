@@ -1034,3 +1034,50 @@ percentile to the wrong reference distribution. For transgender users the medica
 reference is genuinely unsettled, since ECG norms track hormonal and anatomical factors rather
 than recorded sex. The device should let the field be changed and should say which reference it
 used, rather than pretending the question does not exist.
+
+## 2026-08-16: hardware CAD, wiring, and the ESP32-C3 option resolved
+
+### Sizing sheets downloaded and independently verified
+`hardware/datasheets/`: Espressif DevKitC-1 DXF (726 KB, import straight to OnShape) and
+dimensions PDF, SparkFun AD8232 Eagle files, AD8232 datasheet (via SparkFun's mirror; Analog
+Devices blocks direct fetch), Pi 5 mechanical drawing. 7 of 8 links live on first try.
+
+**Re-parsed the AD8232 board file myself rather than trusting the earlier extraction.** Confirmed:
+outline 35.56 x 27.94 mm (4 segments on layer 20), four STAND-OFF elements at (2.54,2.54),
+(33.02,2.54), (2.54,25.40), (33.02,25.40), drill 3.302 mm, hole pattern 30.48 x 22.86 with a
+uniform 2.54 mm inset. First parse attempt was wrong (grabbed package-local hole definitions
+instead of placed elements); fixed before reporting, since bosses 20 mm out of place is exactly
+the class of error the fact-checker caught on the Pi 5.
+
+### ESP32-C3 SuperMini resolved
+22.5 x 18 mm board, 24 x 18 bounding box (USB-C protrudes ~2 mm). $6.00 at Lonely Binary, sold in
+multiples of 3. Community-documented (Mischianti, sigmdel, FritzenLab), NOT an official Espressif
+drawing, so good but not vendor-verified. Single-core RISC-V @160 MHz, 400 KB SRAM, ADC1 on
+GPIO0-4 only.
+
+### CAD generated: `hardware/cad/build_cad.py`, STL in `hardware/cad/stl/`
+Parametric, trimesh + manifold3d booleans, all meshes **watertight**. Produces board blanks for
+all three boards and base+lid for both build variants.
+
+**FINDING THAT CHANGED THE DECISION: both variants come out identically sized, 115 x 50 x 18 mm.**
+The thumb pads set the envelope (2 x 35 mm pads + 25 mm gap + margins = 111 mm), and every board
+fits inside that regardless. I had assumed the C3 would buy a smaller device; it does not.
+
+Consequence: the MCU choice is now purely compute/cost/documentation, with size removed. And the
+enclosure does not change, so prototyping on the S3 and swapping to the C3 later is free.
+
+Print estimate: ~13 g at 35% infill, about $0.31 of filament per unit.
+
+### Wiring: `hardware/WIRING.md`
+Both MCU options pinned out. The binding constraint on every ESP32 part: **ADC2 is unusable while
+WiFi is active**, so the ECG signal must sit on ADC1. S3 gets GPIO1 (ADC1_CH0); C3 gets GPIO2
+(ADC1_CH2), and the C3's ADC1 budget is only GPIO0-4. Leads-off pins deliberately placed off the
+ADC block. On the C3, avoid GPIO8 (onboard LED) and GPIO9 (boot strap).
+
+Also specified the **injection rig** for validation: 100 kΩ / 100 Ω divider gives 1/1001
+attenuation (1 V RMS headphone out -> 0.999 mV, ECG amplitude) with 99.9 Ω output impedance.
+Bench-only, never with a person connected. Tests the amplifier, ADC and firmware; does NOT test
+the electrode-skin interface, lead vector, or motion. That limitation goes in the paper.
+
+RECOMMENDATION: prototype on ESP32-S3 DevKitC-1 (better documented, wider ADC1 budget, ~0.5 s
+inference), keep the C3 SuperMini as a cost-down (~1.5-2.5 s [ESTIMATE], unmeasured).
