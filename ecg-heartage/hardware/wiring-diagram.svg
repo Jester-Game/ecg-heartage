@@ -1,0 +1,92 @@
+<svg viewBox="0 0 900 600" xmlns="http://www.w3.org/2000/svg" width="900" height="600">
+<style>
+text{font-family:-apple-system,system-ui,sans-serif;fill:#16191f}
+.t{font-size:13px;font-weight:600}.s{font-size:10.5px;fill:#6b7280}
+.p{font-size:11px;font-family:Menlo,monospace}
+.w{stroke-width:2;fill:none}.box{fill:#fff;stroke:#d8d3cc;stroke-width:1.2}
+.hdr{font-size:11px;font-weight:700;letter-spacing:.06em;fill:#6b7280}
+</style>
+<rect width="900" height="600" fill="#fbfaf8"/>
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#9aa0a8"/></marker></defs>
+
+<text class="hdr" x="14" y="26">ELECTRODES (3, not 2)</text>
+<rect class="box" x="14" y="38" width="132" height="34" rx="5"/>
+<circle cx="32" cy="55" r="6" fill="#c0392b"/><text class="t" x="46" y="53">RA</text><text class="s" x="46" y="66">right thumb pad</text>
+<rect class="box" x="14" y="82" width="132" height="34" rx="5"/>
+<circle cx="32" cy="99" r="6" fill="#b7791f"/><text class="t" x="46" y="97">LA</text><text class="s" x="46" y="110">left thumb pad</text>
+<rect class="box" x="14" y="126" width="132" height="34" rx="5"/>
+<circle cx="32" cy="143" r="6" fill="#2f7d5d"/><text class="t" x="46" y="141">RL</text><text class="s" x="46" y="154">driven reference</text>
+<path class="w" stroke="#c0392b" d="M146 55 L214 55"/>
+<path class="w" stroke="#b7791f" d="M146 99 L214 99"/>
+<path class="w" stroke="#2f7d5d" d="M146 143 L214 143"/>
+
+<rect class="box" x="214" y="34" width="176" height="182" rx="6"/>
+<text class="t" x="302" y="56" text-anchor="middle">AD8232</text>
+<text class="s" x="302" y="70" text-anchor="middle">instrumentation amp, gain ~100</text>
+<line x1="226" y1="80" x2="378" y2="80" stroke="#d8d3cc"/>
+<text class="p" x="228" y="98">RA  LA  RL   in</text>
+<text class="p" x="228" y="120" fill="#2c5f8a">OUTPUT</text><text class="s" x="292" y="120">analog ECG</text>
+<text class="p" x="228" y="140">LO+ / LO-</text><text class="s" x="304" y="140">leads-off</text>
+<text class="p" x="228" y="160">3.3V / GND</text>
+<text class="p" x="228" y="180">SDN</text><text class="s" x="264" y="180">tie to 3V3</text>
+<text class="s" x="228" y="202">3.3 V part. Never 5 V.</text>
+<path class="w" stroke="#2c5f8a" d="M390 120 L470 120" marker-end="url(#ar)"/>
+<path class="w" stroke="#9aa0a8" d="M390 140 L470 140" marker-end="url(#ar)"/>
+<path class="w" stroke="#9aa0a8" d="M390 160 L470 160" marker-end="url(#ar)"/>
+
+<text class="hdr" x="474" y="26">PICK ONE MCU</text>
+<rect class="box" x="474" y="34" width="196" height="112" rx="6"/>
+<text class="t" x="486" y="54">ESP32-S3 DevKitC-1</text>
+<text class="s" x="486" y="68">recommended for prototype</text>
+<line x1="486" y1="76" x2="658" y2="76" stroke="#d8d3cc"/>
+<text class="p" x="486" y="94" fill="#2c5f8a">OUTPUT to GPIO1</text><text class="s" x="608" y="94">ADC1_CH0</text>
+<text class="p" x="486" y="112">LO+ to GPIO15</text>
+<text class="p" x="486" y="130">LO- to GPIO16</text>
+
+<rect class="box" x="686" y="34" width="200" height="112" rx="6"/>
+<text class="t" x="698" y="54">ESP32-C3 SuperMini</text>
+<text class="s" x="698" y="68">cost-down, same enclosure</text>
+<line x1="698" y1="76" x2="874" y2="76" stroke="#d8d3cc"/>
+<text class="p" x="698" y="94" fill="#2c5f8a">OUTPUT to GPIO3</text><text class="s" x="820" y="94">ADC1_CH3</text>
+<text class="p" x="698" y="112">LO+ to GPIO6</text>
+<text class="p" x="698" y="130">LO- to GPIO7</text>
+
+<rect x="474" y="158" width="412" height="58" rx="5" fill="#f6e4d7" stroke="#d8d3cc"/>
+<text class="t" x="486" y="177" fill="#c0392b">Two traps that break working builds</text>
+<text class="s" x="486" y="193">1. ADC2 dies when WiFi turns on. The ECG must be on an ADC1 pin.</text>
+<text class="s" x="486" y="208">2. C3 GPIO2 is a strapping pin, must be HIGH at reset. Use GPIO3 instead.</text>
+
+<rect class="box" x="14" y="240" width="376" height="96" rx="6"/>
+<text class="t" x="26" y="260">Grounding, matters more than pin numbers</text>
+<text class="s" x="26" y="280">Star ground: AD8232 GND meets MCU GND at exactly ONE point.</text>
+<text class="s" x="26" y="296">Twist RA and LA leads together. Loose parallel wires are an antenna.</text>
+<text class="s" x="26" y="312">Keep radio and battery away from the analog side (stacked layout).</text>
+<text class="s" x="26" y="328">Battery power only while electrodes touch a person. Never mains.</text>
+
+<text class="hdr" x="14" y="372">BENCH VALIDATION RIG, signal injection, no human connected</text>
+<rect class="box" x="14" y="384" width="872" height="150" rx="6"/>
+<text class="s" x="28" y="406">Plays all 132,161 dataset records through the real amplifier, so we MEASURE the degradation curve instead of simulating it.</text>
+<rect class="box" x="30" y="422" width="120" height="44" rx="5"/>
+<text class="t" x="90" y="442" text-anchor="middle">laptop</text>
+<text class="s" x="90" y="456" text-anchor="middle">headphone out ~1 V</text>
+<path class="w" stroke="#9aa0a8" d="M150 438 L206 438"/>
+<rect x="206" y="428" width="80" height="20" fill="none" stroke="#16191f" stroke-width="1.5"/>
+<text class="p" x="246" y="442" text-anchor="middle">100 k</text>
+<path class="w" stroke="#9aa0a8" d="M286 438 L360 438"/>
+<circle cx="330" cy="438" r="3" fill="#16191f"/>
+<path class="w" stroke="#9aa0a8" d="M330 438 L330 480"/>
+<rect x="310" y="480" width="40" height="18" fill="none" stroke="#16191f" stroke-width="1.5"/>
+<text class="p" x="330" y="494" text-anchor="middle">100</text>
+<path class="w" stroke="#9aa0a8" d="M330 498 L330 516 L90 516 L90 466"/>
+<text class="s" x="150" y="512">headphone sleeve / GND</text>
+<path class="w" stroke="#2c5f8a" d="M360 438 L430 438" marker-end="url(#ar)"/>
+<text class="p" x="436" y="434">to AD8232 LA</text>
+<text class="p" x="436" y="450">GND to RA</text>
+<text class="s" x="560" y="428">Attenuation = 100 / 100100 = 1/1001</text>
+<text class="s" x="560" y="446">1 V in gives 0.999 mV out, which is ECG amplitude</text>
+<text class="s" x="560" y="464">Output impedance 99.9 ohm, far below the amp input Z</text>
+<text class="s" x="560" y="482">Use 1% metal film. Measure both, record the real ratio.</text>
+<text class="s" x="560" y="504" fill="#c0392b">Tests amp + ADC + firmware. NOT skin contact or motion.</text>
+<text class="s" x="14" y="560">Corrected 2026-08-23: earlier version put the C3 ECG output on GPIO2, a strapping pin. Now GPIO3.</text>
+<text class="s" x="14" y="578">Not a medical device. Not a diagnosis. Injection and human recording must never happen at the same time.</text>
+</svg>

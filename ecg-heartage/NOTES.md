@@ -1081,3 +1081,28 @@ the electrode-skin interface, lead vector, or motion. That limitation goes in th
 
 RECOMMENDATION: prototype on ESP32-S3 DevKitC-1 (better documented, wider ADC1 budget, ~0.5 s
 inference), keep the C3 SuperMini as a cost-down (~1.5-2.5 s [ESTIMATE], unmeasured).
+
+## 2026-08-23: wiring error caught and fixed, diagram drawn
+
+Sid asked for drawn wiring and for the pin assignments to be checked. Checking found a real error.
+
+### CORRECTION: ESP32-C3 ECG pin was on a strapping pin
+
+WIRING.md had the AD8232 output on **GPIO2** for the C3 option. Per Espressif's ESP32-C3 schematic
+checklist, **GPIO2, GPIO8 and GPIO9 are strapping pins**, and the boot-mode table requires
+**GPIO2 = 1 at reset** for normal SPI boot. The AD8232 output idles near mid-supply (~1.65 V on a
+3.3 V rail), which sits in the ambiguous band at a strapping threshold, so it could have
+intermittently stopped the board booting. That is a nasty class of bug: works sometimes, fails
+sometimes, and looks like a bad solder joint.
+
+Fixed to **GPIO3 (ADC1_CH3)**. Safe non-strapping ADC1 pins on the C3 are GPIO0, GPIO1, GPIO3,
+GPIO4; GPIO0/GPIO1 double as the 32 kHz crystal pins and GPIO4 is JTAG MTMS, so GPIO3 is the clean
+one. Also documented: avoid GPIO8 (onboard LED), GPIO9 (boot strap), GPIO12-17 (in-package SPI
+flash). GPIO6/GPIO7 are JTAG MTCK/MTDO but fine as plain digital inputs.
+
+The S3 assignment (GPIO1 = ADC1_CH0, LO+ GPIO15, LO- GPIO16) was checked and is correct: S3
+strapping pins are GPIO0, GPIO3, GPIO45, GPIO46, none of which we use.
+
+### Drawn wiring: `hardware/wiring-diagram.svg`
+Electrodes -> AD8232 -> both MCU options side by side, plus grounding rules and the injection rig
+with the divider values. Validates as well-formed XML.

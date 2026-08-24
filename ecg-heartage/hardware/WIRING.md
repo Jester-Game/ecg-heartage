@@ -41,13 +41,24 @@ ADC1 covers **GPIO0 through GPIO4 only**, which is a much tighter budget than th
 |---|---|---|
 | 3.3V | 3V3 | onboard regulator supplies 500 mA, ample |
 | GND | GND | |
-| OUTPUT | **GPIO2 (ADC1_CH2)** | ADC1 only. GPIO5 is ADC2, do not use it |
+| OUTPUT | **GPIO3 (ADC1_CH3)** | ADC1 only. NOT GPIO2: it is a strapping pin (see below). GPIO5 is ADC2, unusable with WiFi |
 | LO+ | GPIO6 | digital, outside the ADC block |
 | LO- | GPIO7 | digital, outside the ADC block |
 | SDN | 3V3 | |
 
-Avoid GPIO8 and GPIO9 for anything critical: GPIO8 drives the onboard blue LED and GPIO9 is the
-boot-mode strap. Pulling GPIO9 low at reset puts the board into the bootloader.
+**CORRECTED 2026-08-23.** An earlier version of this file put the ECG output on GPIO2. That is
+wrong and would have cost bench time. Per Espressif's ESP32-C3 schematic checklist, **GPIO2, GPIO8
+and GPIO9 are strapping pins**, and the boot-mode table requires **GPIO2 = 1 at reset** for normal
+SPI boot. The AD8232 output idles near mid-supply (~1.65 V on a 3.3 V rail), which sits in the
+ambiguous band at a strapping threshold, so it could intermittently stop the board booting.
+
+Safe ADC1 pins on the C3 that are NOT strapping pins: GPIO0, GPIO1, GPIO3, GPIO4.
+GPIO0 and GPIO1 double as the 32 kHz crystal pins and GPIO4 is JTAG MTMS, so **GPIO3 is the clean
+choice** and is what this file now specifies.
+
+Also avoid: GPIO8 (onboard blue LED), GPIO9 (boot strap, has an internal pull-up; pulling it low
+at reset enters the bootloader), and GPIO12-17 (in-package SPI flash, do not touch).
+GPIO6 and GPIO7 are JTAG MTCK/MTDO but are fine as plain digital inputs.
 
 ### Choosing between them
 
