@@ -5,6 +5,10 @@ age and sex from a heartbeat trace? A small 1D CNN (133,730 parameters) answers 
 public clinical data, and the hardware folder holds the handheld rig built to test the same question on
 cheap electronics.
 
+![Where the network looks, on six validation recordings](ecg-heartage/results/figures/saliency.png)
+
+*Where the network looks (1D Grad-CAM) on six validation recordings, evenly spaced by age rather than picked. The first row, a 3-year-old predicted as 51.8, is one of the misses.*
+
 ## Result
 
 Held-out test fold, n = 2,164 records, evaluated once from saved checkpoints. Data: PTB-XL, lead I only,
